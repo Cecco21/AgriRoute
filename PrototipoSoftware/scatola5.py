@@ -8,12 +8,16 @@ import numpy as np
 from pyproj import Transformer
 from shapely.geometry import Polygon, LineString, MultiLineString, Point
 from shapely.affinity import rotate
+from shapely.ops import nearest_points
 
-from PyQt6.QtCore import Qt, QTimer, QPointF, QThread, pyqtSignal
-from PyQt6.QtGui import QPainter, QColor, QPen, QBrush, QPolygonF
+from PyQt6.QtCore import Qt, QTimer, QPointF, QThread, pyqtSignal, QRectF
+from PyQt6.QtGui import (
+    QPainter, QColor, QPen, QBrush, QPolygonF,
+    QLinearGradient, QRadialGradient, QPainterPath
+)
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QComboBox, QLineEdit, QSlider, QPushButton, QGroupBox,
+    QLabel, QComboBox, QSlider, QPushButton, QGroupBox,
     QMessageBox, QListWidget, QInputDialog
 )
 
@@ -58,6 +62,85 @@ class ESPCommandListener(QThread):
 
 class FieldPhysics:
     @staticmethod
+    def _get_safe_inner_poly(poly, margin):
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        safe = poly.buffer(-margin)
+        if safe.is_empty or safe.area < 15.0:
+            safe = poly.buffer(-max(2.5, margin * 0.5))
+            if safe.is_empty:
+                safe = poly.buffer(-0.5)
+                if safe.is_empty:
+                    safe = poly
+        if not isinstance(safe, Polygon):
+            safe = max(safe.geoms, key=lambda g: g.area)
+        return safe
+
+    @staticmethod
+    def _clamp_inside(pt_arr, safe_poly):
+        p_chk = Point(float(pt_arr[0]), float(pt_arr[1]))
+        if not safe_poly.covers(p_chk):
+            _, snapped = nearest_points(p_chk, safe_poly)
+            return np.array([snapped.x, snapped.y], dtype=float)
+        return pt_arr
+
+    @staticmethod
+    def _connect_waypoints_inside(waypoints, safe_poly, obstacles=None, width=5.0):
+        """Collega i punti garantendo che nessun segmento di raccordo attraversi rientranze esterne."""
+        if not waypoints:
+            return []
+
+        ring = safe_poly.exterior
+        ring_len = ring.length
+        dense_pts = [waypoints[0]]
+
+        def avoid_obstacles(pt_xy):
+            adj = np.array([pt_xy[0], pt_xy[1]], dtype=float)
+            if obstacles:
+                for obs in obstacles:
+                    oc = np.array([obs["x"], obs["y"]])
+                    safe_d = obs["radius"] + (width / 2.0) + 1.5
+                    vec = adj - oc
+                    d = np.linalg.norm(vec)
+                    if d < safe_d:
+                        push = vec / d if d > 1e-4 else np.array([1.0, 0.0])
+                        adj = oc + push * safe_d
+            return FieldPhysics._clamp_inside(adj, safe_poly)
+
+        for i in range(len(waypoints) - 1):
+            p1 = waypoints[i]
+            p2 = waypoints[i + 1]
+            seg = LineString([p1, p2])
+
+            # Se il segmento attraversa una rientranza concava uscendo da safe_poly,
+            # seguiamo il bordo interno di safe_poly lungo l'arco più corto
+            if not safe_poly.buffer(0.05).covers(seg) and ring_len > 1.0:
+                d1 = ring.project(Point(p1))
+                d2 = ring.project(Point(p2))
+                diff = (d2 - d1) % ring_len
+                if diff <= ring_len / 2.0:
+                    arc_dists = np.linspace(0.0, diff, max(int(diff / 0.8), 4))
+                    arc_pts = [ring.interpolate((d1 + step) % ring_len) for step in arc_dists]
+                else:
+                    back_diff = ring_len - diff
+                    arc_dists = np.linspace(0.0, back_diff, max(int(back_diff / 0.8), 4))
+                    arc_pts = [ring.interpolate((d1 - step) % ring_len) for step in arc_dists]
+
+                for ap in arc_pts[1:]:
+                    adj = avoid_obstacles((ap.x, ap.y))
+                    dense_pts.append((float(adj[0]), float(adj[1])))
+            else:
+                dist = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+                steps = max(int(dist / 0.8), 2)
+                for t in np.linspace(0.0, 1.0, steps)[1:]:
+                    px = (1.0 - t) * p1[0] + t * p2[0]
+                    py = (1.0 - t) * p1[1] + t * p2[1]
+                    adj = avoid_obstacles((px, py))
+                    dense_pts.append((float(adj[0]), float(adj[1])))
+
+        return dense_pts
+
+    @staticmethod
     def generate_hidden_obstacles(poly):
         minx, miny, maxx, maxy = poly.bounds
         obs_types = [("Albero", 5.0), ("Traliccio", 3.5), ("Masso/Pozzo", 4.2)]
@@ -67,41 +150,50 @@ class FieldPhysics:
             for _ in range(45):
                 rx = np.random.uniform(minx + 16, maxx - 16)
                 ry = np.random.uniform(miny + 16, maxy - 16)
-                if poly.buffer(-11).contains(Point(rx, ry)):
+                if poly.buffer(-12).contains(Point(rx, ry)):
                     otype, rad = obs_types[idx % len(obs_types)]
                     obs_list.append({"x": float(rx), "y": float(ry), "radius": rad, "type": otype})
                     break
         return obs_list
 
     @staticmethod
-    def build_perimeter_trajectory(poly, width=6.0):
-        inset = poly.buffer(-(width / 2.0))
-        if inset.is_empty or not isinstance(inset, Polygon):
-            inset = poly
+    def build_perimeter_trajectory(poly, width=5.0):
+        inset = FieldPhysics._get_safe_inner_poly(poly, (width / 2.0) + 2.5)
         coords = list(inset.exterior.coords)
-        traj = []
-        for k in range(len(coords) - 1):
-            p1, p2 = np.array(coords[k]), np.array(coords[k + 1])
-            steps = max(int(np.linalg.norm(p2 - p1) / 0.8), 6)
-            for t in np.linspace(0, 1, steps, endpoint=False):
-                pt = (1 - t) * p1 + t * p2
-                traj.append((float(pt[0]), float(pt[1])))
-        if coords:
-            traj.append((float(coords[-1][0]), float(coords[-1][1])))
-        return traj
+        waypoints = [(float(x), float(y)) for x, y in coords]
+        return FieldPhysics._connect_waypoints_inside(waypoints, inset, obstacles=None, width=width)
 
     @staticmethod
-    def build_work_trajectory(poly, width=6.0, obstacles=None):
-        centroid = poly.centroid
-        min_rect = poly.minimum_rotated_rectangle
+    def build_headland_trajectory(poly, width=5.0, obstacles=None):
+        """Metodo Classico: 2 giri completi di capezzagna lungo il confine + passate interne sequenziali."""
+        safe_poly = FieldPhysics._get_safe_inner_poly(poly, (width / 2.0) + 2.5)
+        waypoints = []
+
+        for ring_idx in range(2):
+            ring_poly = poly.buffer(-width * (ring_idx + 0.5) - 2.5)
+            if ring_poly.is_empty:
+                continue
+            polys = [ring_poly] if isinstance(ring_poly, Polygon) else list(ring_poly.geoms)
+            for p in polys:
+                if isinstance(p, Polygon) and not p.is_empty:
+                    for x, y in p.exterior.coords:
+                        pt = FieldPhysics._clamp_inside(np.array([x, y], dtype=float), safe_poly)
+                        waypoints.append((float(pt[0]), float(pt[1])))
+
+        inner_poly = poly.buffer(-width * 2.0 - 2.5)
+        if inner_poly.is_empty:
+            return FieldPhysics._connect_waypoints_inside(waypoints, safe_poly, obstacles=obstacles, width=width)
+
+        centroid = inner_poly.centroid
+        min_rect = inner_poly.minimum_rotated_rectangle
         rect_coords = list(min_rect.exterior.coords)
         edge_vectors = [np.array(rect_coords[i + 1]) - np.array(rect_coords[i]) for i in range(4)]
         longest_vec = edge_vectors[np.argmax([np.linalg.norm(v) for v in edge_vectors])]
         angle_rad = np.arctan2(longest_vec[1], longest_vec[0])
 
-        rot_poly = rotate(poly, -angle_rad, use_radians=True, origin=centroid)
+        rot_poly = rotate(inner_poly, -angle_rad, use_radians=True, origin=centroid)
         minx, miny, maxx, maxy = rot_poly.bounds
-        y_coords = np.arange(miny + width / 2.0, maxy, width)
+        y_coords = np.arange(miny + width * 0.25, maxy, width)
 
         swaths_rot = []
         for y in y_coords:
@@ -110,7 +202,44 @@ class FieldPhysics:
                 swaths_rot.append(inter)
             elif isinstance(inter, MultiLineString):
                 for g in inter.geoms:
-                    if not g.is_empty:
+                    if not g.is_empty and g.length > 0.5:
+                        swaths_rot.append(g)
+
+        swaths = [rotate(s, angle_rad, use_radians=True, origin=centroid) for s in swaths_rot]
+        for i, line in enumerate(swaths):
+            c = list(line.coords)
+            ordered_c = c[::-1] if i % 2 == 1 else c
+            for x, y in ordered_c:
+                pt = FieldPhysics._clamp_inside(np.array([x, y], dtype=float), safe_poly)
+                waypoints.append((float(pt[0]), float(pt[1])))
+
+        return FieldPhysics._connect_waypoints_inside(waypoints, safe_poly, obstacles=obstacles, width=width)
+
+    @staticmethod
+    def build_work_trajectory(poly, width=5.0, obstacles=None):
+        """Metodo Ottimizzato AgriRoute: corsie alterne allineate al lato lungo senza mai uscire dal campo."""
+        safe_poly = FieldPhysics._get_safe_inner_poly(poly, (width / 2.0) + 2.5)
+        centroid = safe_poly.centroid
+        min_rect = safe_poly.minimum_rotated_rectangle
+        rect_coords = list(min_rect.exterior.coords)
+        edge_vectors = [np.array(rect_coords[i + 1]) - np.array(rect_coords[i]) for i in range(4)]
+        longest_vec = edge_vectors[np.argmax([np.linalg.norm(v) for v in edge_vectors])]
+        angle_rad = np.arctan2(longest_vec[1], longest_vec[0])
+
+        rot_poly = rotate(safe_poly, -angle_rad, use_radians=True, origin=centroid)
+        minx, miny, maxx, maxy = rot_poly.bounds
+        y_coords = np.arange(miny + width * 0.25, maxy, width)
+        if len(y_coords) == 0:
+            y_coords = np.array([(miny + maxy) / 2.0])
+
+        swaths_rot = []
+        for y in y_coords:
+            inter = rot_poly.intersection(LineString([(minx - 300, y), (maxx + 300, y)]))
+            if isinstance(inter, LineString) and not inter.is_empty:
+                swaths_rot.append(inter)
+            elif isinstance(inter, MultiLineString):
+                for g in inter.geoms:
+                    if not g.is_empty and g.length > 0.5:
                         swaths_rot.append(g)
 
         swaths = [rotate(s, angle_rad, use_radians=True, origin=centroid) for s in swaths_rot]
@@ -119,25 +248,13 @@ class FieldPhysics:
             c = list(line.coords)
             ordered.append(c[::-1] if i % 2 == 1 else c)
 
-        traj = []
+        waypoints = []
         for swath in ordered:
-            for k in range(len(swath) - 1):
-                p1, p2 = np.array(swath[k]), np.array(swath[k + 1])
-                steps = max(int(np.linalg.norm(p2 - p1) / 0.8), 4)
-                for t in np.linspace(0, 1, steps, endpoint=False):
-                    pt = (1 - t) * p1 + t * p2
-                    adj = np.array([pt[0], pt[1]], dtype=float)
-                    if obstacles:
-                        for obs in obstacles:
-                            oc = np.array([obs["x"], obs["y"]])
-                            safe_d = obs["radius"] + (width / 2.0) + 1.5
-                            vec = adj - oc
-                            d = np.linalg.norm(vec)
-                            if d < safe_d:
-                                push = vec / d if d > 1e-4 else np.array([1.0, 0.0])
-                                adj = oc + push * safe_d
-                    traj.append((float(adj[0]), float(adj[1])))
-        return traj
+            for x, y in swath:
+                pt = FieldPhysics._clamp_inside(np.array([x, y], dtype=float), safe_poly)
+                waypoints.append((float(pt[0]), float(pt[1])))
+
+        return FieldPhysics._connect_waypoints_inside(waypoints, safe_poly, obstacles=obstacles, width=width)
 
 
 class TractorFieldCanvas(QWidget):
@@ -150,7 +267,7 @@ class TractorFieldCanvas(QWidget):
         self.trail = []
         self.obstacles = []
         self.step = 0
-        self.mode_color = QColor("#06B6D4")
+        self.mode_color = QColor("#00F0FF")
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.speed_ms = 10
@@ -198,10 +315,46 @@ class TractorFieldCanvas(QWidget):
             self.timer.stop()
             self.simulation_done.emit()
 
+    def _draw_tractor_icon(self, painter, pos_scr, angle_deg):
+        painter.save()
+        painter.translate(pos_scr)
+        painter.rotate(angle_deg)
+
+        painter.setBrush(QBrush(QColor(0, 0, 0, 110)))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(QRectF(-14, -9, 30, 20), 4, 4)
+
+        painter.setBrush(QBrush(QColor("#111827")))
+        painter.setPen(QPen(QColor("#374151"), 1))
+        painter.drawRoundedRect(QRectF(-11, -12, 10, 4.5), 1.5, 1.5)
+        painter.drawRoundedRect(QRectF(-11, 7.5, 10, 4.5), 1.5, 1.5)
+        painter.drawRoundedRect(QRectF(5, -10, 7.5, 3.8), 1.2, 1.2)
+        painter.drawRoundedRect(QRectF(5, 6.2, 7.5, 3.8), 1.2, 1.2)
+
+        painter.setBrush(QBrush(QColor("#DC2626")))
+        painter.setPen(QPen(QColor("#991B1B"), 1.2))
+        painter.drawRoundedRect(QRectF(-2, -5.5, 16, 11), 2.5, 2.5)
+
+        painter.setBrush(QBrush(QColor("#1E293B")))
+        painter.setPen(QPen(QColor("#94A3B8"), 1))
+        painter.drawRoundedRect(QRectF(-10, -7, 10, 14), 2, 2)
+        painter.setBrush(QBrush(QColor("#B91C1C")))
+        painter.drawRoundedRect(QRectF(-8.5, -5.5, 7, 11), 1.5, 1.5)
+
+        painter.setBrush(QBrush(QColor(self.mode_color)))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(QPointF(-5, 0), 2, 2)
+
+        painter.restore()
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), QColor("#0E1410"))
+
+        bg_grad = QRadialGradient(self.width() / 2.0, self.height() / 2.0, max(self.width(), self.height()) * 0.7)
+        bg_grad.setColorAt(0.0, QColor("#121D16"))
+        bg_grad.setColorAt(1.0, QColor("#080E0B"))
+        p.fillRect(self.rect(), QBrush(bg_grad))
 
         if self.poly is None:
             p.setPen(QColor("#9CA3AF"))
@@ -217,36 +370,65 @@ class TractorFieldCanvas(QWidget):
         def to_scr(x, y):
             return QPointF(sx0 + (x - cx) * scale, sy0 - (y - cy) * scale)
 
+        # Griglia topografica GPS
+        p.setPen(QPen(QColor(34, 197, 94, 30), 1))
+        for gx in np.linspace(cx - span * 0.85, cx + span * 0.85, 12):
+            p.drawLine(to_scr(gx, cy - span * 0.85), to_scr(gx, cy + span * 0.85))
+        for gy in np.linspace(cy - span * 0.85, cy + span * 0.85, 12):
+            p.drawLine(to_scr(cx - span * 0.85, gy), to_scr(cx + span * 0.85, gy))
+
         pts = [to_scr(x, y) for x, y in self.poly.exterior.coords]
-        p.setBrush(QBrush(QColor(56, 78, 62, 160)))
-        p.setPen(QPen(QColor("#68A338"), 2))
-        p.drawPolygon(QPolygonF(pts))
+        poly_q = QPolygonF(pts)
+
+        grad_field = QLinearGradient(poly_q.boundingRect().topLeft(), poly_q.boundingRect().bottomRight())
+        grad_field.setColorAt(0.0, QColor("#29472B"))
+        grad_field.setColorAt(1.0, QColor("#1E3620"))
+        p.setBrush(QBrush(grad_field))
+        p.setPen(QPen(QColor("#10B981"), 2.2))
+        p.drawPolygon(poly_q)
+
+        # Solchi agricoli
+        p.save()
+        clip_path = QPainterPath()
+        clip_path.addPolygon(poly_q)
+        p.setClipPath(clip_path)
+        p.setPen(QPen(QColor(134, 239, 172, 22), 1))
+        brect = poly_q.boundingRect()
+        for sy in np.arange(brect.top(), brect.bottom(), 5.0):
+            p.drawLine(QPointF(brect.left(), sy), QPointF(brect.right(), sy))
+        p.restore()
 
         for obs in self.obstacles:
             oc = to_scr(obs["x"], obs["y"])
             r_px = max(6, int(obs["radius"] * scale))
-            p.setBrush(QBrush(QColor(220, 38, 38, 120)))
-            p.setPen(QPen(QColor("#EF4444"), 1.5))
+            p.setBrush(QBrush(QColor(239, 68, 68, 95)))
+            p.setPen(QPen(QColor("#F87171"), 1.5, Qt.PenStyle.DashLine))
             p.drawEllipse(oc, r_px, r_px)
 
         if len(self.trail) > 1:
-            p.setPen(QPen(self.mode_color, 3))
             scr_trail = [to_scr(x, y) for x, y in self.trail]
-            for i in range(len(scr_trail) - 1):
-                p.drawLine(scr_trail[i], scr_trail[i + 1])
+            poly_trail = QPolygonF(scr_trail)
+
+            p.save()
+            p.setClipPath(clip_path)
+            glow_c = QColor(self.mode_color.red(), self.mode_color.green(), self.mode_color.blue(), 60)
+            p.setPen(QPen(glow_c, 6.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawPolyline(poly_trail)
+
+            p.setPen(QPen(self.mode_color, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawPolyline(poly_trail)
 
             cur = scr_trail[-1]
-            p.setBrush(QBrush(QColor("#DC2626")))
-            p.setPen(QPen(QColor("#FFFFFF"), 1.5))
-            p.drawEllipse(cur, 8, 8)
-            p.setBrush(QBrush(QColor("#F97316")))
-            p.drawRect(int(cur.x() - 4), int(cur.y() - 4), 8, 8)
+            prev = scr_trail[-2]
+            heading_deg = math.degrees(math.atan2(cur.y() - prev.y(), cur.x() - prev.x()))
+            self._draw_tractor_icon(p, cur, heading_deg)
+            p.restore()
 
 
 class ESP32BoxWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("📡 SCATOLA MAGNETICA ESP32 (Unità sul Trattore)")
+        self.setWindowTitle("📡 SCATOLA MAGNETICA ESP32 (Sensore GPS/IMU Passivo sul Trattore)")
         self.resize(1040, 650)
 
         self.virtual_fields = self._load_virtual_fields()
@@ -261,7 +443,7 @@ class ESP32BoxWindow(QMainWindow):
         left = QVBoxLayout()
         left.setSpacing(8)
 
-        grp_cfg = QGroupBox("1. Campo & Configurazione Trattore")
+        grp_cfg = QGroupBox("1. Selezione Campo & Velocità Sensore")
         gl = QVBoxLayout(grp_cfg)
 
         gl.addWidget(QLabel("Campo da percorrere:"))
@@ -280,31 +462,20 @@ class ESP32BoxWindow(QMainWindow):
         self.btn_delete_field = QPushButton("🗑️")
         self.btn_delete_field.setToolTip("Elimina campo")
         self.btn_delete_field.setFixedWidth(34)
-        self.btn_delete_field.setStyleSheet("background-color: #991B1B; border: 1px solid #DC2626; color: white;")
+        self.btn_delete_field.setStyleSheet("background-color: #7F1D1D; border: 1px solid #DC2626; color: white;")
         self.btn_delete_field.clicked.connect(self.delete_selected_field)
         field_row.addWidget(self.btn_delete_field)
         gl.addLayout(field_row)
 
         self.btn_random_field = QPushButton("🎲 Genera Nuovo Campo Casuale")
-        self.btn_random_field.setStyleSheet("background-color: #2563EB; color: white; font-weight: bold; padding: 6px 10px;")
+        self.btn_random_field.setStyleSheet("background-color: #0284C7; color: white; font-weight: bold; padding: 6px 10px; border: none;")
         self.btn_random_field.clicked.connect(self.generate_random_field)
         gl.addWidget(self.btn_random_field)
 
-        gl.addWidget(QLabel("Trattore:"))
-        self.combo_tractor = QComboBox()
-        self.combo_tractor.addItems(["John Deere 6155R", "New Holland T7", "Fendt 724 Vario"])
-        gl.addWidget(self.combo_tractor)
-
-        gl.addWidget(QLabel("Attrezzo:"))
-        self.combo_tool = QComboBox()
-        self.combo_tool.addItem("Barra Diserbo Gaspardo (6.0m)", ("Barra Diserbo Gaspardo", 6.0))
-        self.combo_tool.addItem("Seminatrice Maschio (4.5m)", ("Seminatrice Maschio", 4.5))
-        self.combo_tool.addItem("Aratro 3 Vomeri (3.0m)", ("Aratro 3 Vomeri", 3.0))
-        gl.addWidget(self.combo_tool)
-
-        gl.addWidget(QLabel("Nome Lavorazione:"))
-        self.txt_work = QLineEdit("Diserbo Primaverile")
-        gl.addWidget(self.txt_work)
+        lbl_passive = QLabel("ℹ️ Nota Hardware: La scatola registra solo tracce GPS, ostacoli e altimetria (veicolo e attrezzo vengono associati in App allo scarico).")
+        lbl_passive.setWordWrap(True)
+        lbl_passive.setStyleSheet("color: #9CA3AF; font-size: 11px;")
+        gl.addWidget(lbl_passive)
 
         gl.addWidget(QLabel("⚡ Velocità Simulazione (1x -> 50x):"))
         self.slider_spd = QSlider(Qt.Orientation.Horizontal)
@@ -315,21 +486,26 @@ class ESP32BoxWindow(QMainWindow):
 
         left.addWidget(grp_cfg)
 
-        grp_ops = QGroupBox("2. Azioni Scatola ESP32 in Campo")
+        grp_ops = QGroupBox("2. Registrazioni Scatola ESP32 in Campo")
         go = QVBoxLayout(grp_ops)
 
         self.btn_perim = QPushButton("1️⃣ Registra Perimetro Campo Nuovo")
-        self.btn_perim.setStyleSheet("background-color: #06B6D4; color: #0E1410; font-weight: bold; padding: 8px;")
+        self.btn_perim.setStyleSheet("background-color: #00F0FF; color: #05100A; font-weight: bold; padding: 8px; border: none;")
         self.btn_perim.clicked.connect(self.run_perimeter)
         go.addWidget(self.btn_perim)
 
+        self.btn_headland = QPushButton("🔄 Lavorazione CLASSICA (2 Giri Capezzagna + Sequenziali)")
+        self.btn_headland.setStyleSheet("background-color: #A855F7; color: white; font-weight: bold; padding: 8px; border: none;")
+        self.btn_headland.clicked.connect(self.run_headland_classic)
+        go.addWidget(self.btn_headland)
+
         self.btn_unopt = QPushButton("2️⃣ Lavorazione NON Ottimizzata (+ Rilievo Ostacoli/3D)")
-        self.btn_unopt.setStyleSheet("background-color: #68A338; color: white; font-weight: bold; padding: 8px;")
+        self.btn_unopt.setStyleSheet("background-color: #10B981; color: #05100A; font-weight: bold; padding: 8px; border: none;")
         self.btn_unopt.clicked.connect(self.run_unoptimized)
         go.addWidget(self.btn_unopt)
 
         self.btn_opt = QPushButton("3️⃣ Lavorazione OTTIMIZZATA (Su Passate App)")
-        self.btn_opt.setStyleSheet("background-color: #FFDE00; color: #0E1410; font-weight: bold; padding: 8px;")
+        self.btn_opt.setStyleSheet("background-color: #38BDF8; color: #05100A; font-weight: bold; padding: 8px; border: none;")
         self.btn_opt.clicked.connect(self.run_optimized)
         go.addWidget(self.btn_opt)
 
@@ -342,7 +518,7 @@ class ESP32BoxWindow(QMainWindow):
         gm.addWidget(self.list_flash)
 
         self.btn_send_home = QPushButton("🏠 Rientra in Azienda (Invia Dati all'App)")
-        self.btn_send_home.setStyleSheet("background-color: #F97316; color: white; font-weight: bold; padding: 9px;")
+        self.btn_send_home.setStyleSheet("background-color: #F97316; color: white; font-weight: bold; padding: 9px; border: none;")
         self.btn_send_home.clicked.connect(self.transmit_to_home_app)
         gm.addWidget(self.btn_send_home)
 
@@ -424,7 +600,6 @@ class ESP32BoxWindow(QMainWindow):
             idx = self.combo_field.currentIndex()
             self.combo_field.setItemText(idx, new_name)
 
-            # Aggiorna anche eventuali pacchetti in attesa nella memoria flash della ESP32
             for pkt in self.flash_queue:
                 if pkt.get("field_name") == old_name:
                     pkt["field_name"] = new_name
@@ -504,8 +679,7 @@ class ESP32BoxWindow(QMainWindow):
             return
 
         finfo = self.virtual_fields[fname]
-        _, width = self.combo_tool.currentData()
-        traj = FieldPhysics.build_perimeter_trajectory(finfo["poly"], width)
+        traj = FieldPhysics.build_perimeter_trajectory(finfo["poly"], 5.0)
 
         self.current_sim_payload = {
             "packet_type": "PERIMETER",
@@ -513,7 +687,29 @@ class ESP32BoxWindow(QMainWindow):
             "coords_utm": list(finfo["poly"].exterior.coords),
             "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         }
-        self.canvas.start_run(finfo["poly"], traj, [], "#06B6D4")
+        self.canvas.start_run(finfo["poly"], traj, [], "#00F0FF")
+
+    def run_headland_classic(self):
+        fname = self.combo_field.currentText()
+        if not fname or fname not in self.virtual_fields:
+            QMessageBox.warning(self, "Nessun Campo", "Seleziona o genera prima un campo.")
+            return
+
+        finfo = self.virtual_fields[fname]
+        obs = finfo["obstacles"]
+        traj = FieldPhysics.build_headland_trajectory(finfo["poly"], 5.0, obstacles=obs)
+        total_dist_m = float(LineString(traj).length) if len(traj) > 1 else 0.0
+
+        self.current_sim_payload = {
+            "packet_type": "HEADLAND_WORK",
+            "field_name": fname,
+            "coords_utm": list(finfo["poly"].exterior.coords),
+            "obstacles": obs,
+            "relief": finfo["relief"],
+            "distance_m": total_dist_m,
+            "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        }
+        self.canvas.start_run(finfo["poly"], traj, obs, "#C084FC")
 
     def run_unoptimized(self):
         fname = self.combo_field.currentText()
@@ -522,9 +718,9 @@ class ESP32BoxWindow(QMainWindow):
             return
 
         finfo = self.virtual_fields[fname]
-        tool_name, width = self.combo_tool.currentData()
         obs = finfo["obstacles"]
-        traj = FieldPhysics.build_work_trajectory(finfo["poly"], width, obstacles=obs)
+        traj = FieldPhysics.build_work_trajectory(finfo["poly"], 5.0, obstacles=obs)
+        total_dist_m = float(LineString(traj).length) if len(traj) > 1 else 0.0
 
         self.current_sim_payload = {
             "packet_type": "UNOPTIMIZED_WORK",
@@ -532,13 +728,10 @@ class ESP32BoxWindow(QMainWindow):
             "coords_utm": list(finfo["poly"].exterior.coords),
             "obstacles": obs,
             "relief": finfo["relief"],
-            "work_name": self.txt_work.text().strip() or "Lavorazione Base",
-            "tractor": self.combo_tractor.currentText(),
-            "tool": f"{tool_name} ({width}m)",
-            "fuel": round(np.random.uniform(8.2, 11.4), 1),
+            "distance_m": total_dist_m,
             "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         }
-        self.canvas.start_run(finfo["poly"], traj, obs, "#68A338")
+        self.canvas.start_run(finfo["poly"], traj, obs, "#10B981")
 
     def run_optimized(self):
         fname = self.combo_field.currentText()
@@ -547,9 +740,9 @@ class ESP32BoxWindow(QMainWindow):
             return
 
         finfo = self.virtual_fields[fname]
-        tool_name, width = self.combo_tool.currentData()
         obs = finfo["obstacles"]
-        traj = FieldPhysics.build_work_trajectory(finfo["poly"], width, obstacles=obs)
+        traj = FieldPhysics.build_work_trajectory(finfo["poly"], 5.0, obstacles=obs)
+        total_dist_m = float(LineString(traj).length) if len(traj) > 1 else 0.0
 
         self.current_sim_payload = {
             "packet_type": "OPTIMIZED_WORK",
@@ -557,13 +750,10 @@ class ESP32BoxWindow(QMainWindow):
             "coords_utm": list(finfo["poly"].exterior.coords),
             "obstacles": obs,
             "relief": finfo["relief"],
-            "work_name": self.txt_work.text().strip() or "Lavorazione Ottimizzata",
-            "tractor": self.combo_tractor.currentText(),
-            "tool": f"{tool_name} ({width}m)",
-            "fuel": round(np.random.uniform(6.4, 8.9), 1),
+            "distance_m": total_dist_m,
             "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         }
-        self.canvas.start_run(finfo["poly"], traj, obs, "#FFDE00")
+        self.canvas.start_run(finfo["poly"], traj, obs, "#38BDF8")
 
     def on_sim_finished(self):
         if self.current_sim_payload:
@@ -591,7 +781,7 @@ class ESP32BoxWindow(QMainWindow):
         QMessageBox.information(
             self,
             "Trasmissione Completata",
-            f"📡 {sent_count} pacchetti inviati via Wi-Fi all'App Aziendale!\nMemoria ESP32 svuotata.",
+            f"📡 {sent_count} pacchetti grezzi inviati all'App Aziendale!\nAssocia veicolo e attrezzo direttamente nell'App.",
         )
 
     def clear_flash(self):
@@ -605,11 +795,13 @@ class ESP32BoxWindow(QMainWindow):
             ptype = pkt["packet_type"]
             fname = pkt["field_name"]
             if ptype == "PERIMETER":
-                self.list_flash.addItem(f"🗺️ [PERIMETRO] {fname}")
+                self.list_flash.addItem(f"🗺️ [PERIMETRO GPS] {fname}")
+            elif ptype == "HEADLAND_WORK":
+                self.list_flash.addItem(f"🔄 [CAPEZZAGNA 2 GIRI + SEQUENZIALI] {fname}")
             elif ptype == "UNOPTIMIZED_WORK":
-                self.list_flash.addItem(f"🚜 [NON OTTIMIZZATO] {fname} (+{len(pkt['obstacles'])} ostacoli + 3D)")
+                self.list_flash.addItem(f"🚜 [TRACCIA NON OTTIMIZZATA] {fname} (+{len(pkt['obstacles'])} ostacoli + 3D)")
             else:
-                self.list_flash.addItem(f"🏆 [OTTIMIZZATO] {fname} ({pkt['work_name']})")
+                self.list_flash.addItem(f"🏆 [TRACCIA OTTIMIZZATA] {fname}")
 
     def _save_flash(self):
         with open(ESP_FLASH_FILE, "w") as f:
@@ -633,12 +825,13 @@ class ESP32BoxWindow(QMainWindow):
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setStyleSheet("""
-        QMainWindow, QWidget { background-color: #121A14; color: #F3F4F6; font-family: Segoe UI, sans-serif; }
-        QGroupBox { background-color: #1B261E; border: 1px solid #384E3E; border-radius: 8px; margin-top: 8px; padding-top: 10px; font-weight: bold; color: #68A338; }
-        QLineEdit, QComboBox, QListWidget { background-color: #0E1410; border: 1px solid #384E3E; border-radius: 5px; padding: 5px; color: white; }
-        QPushButton { background-color: #384E3E; border-radius: 6px; padding: 6px; color: white; }
-        QSlider::groove:horizontal { height: 6px; background: #0E1410; border-radius: 3px; }
-        QSlider::handle:horizontal { background: #FFDE00; width: 16px; margin: -5px 0; border-radius: 8px; }
+        QMainWindow, QWidget { background-color: #0A100D; color: #E5E7EB; font-family: Segoe UI, sans-serif; }
+        QGroupBox { background-color: #111A15; border: 1px solid #264032; border-radius: 10px; margin-top: 10px; padding-top: 10px; font-weight: bold; color: #34D399; }
+        QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 5px; }
+        QLineEdit, QComboBox, QListWidget { background-color: #080D0A; border: 1px solid #264032; border-radius: 6px; padding: 5px; color: white; }
+        QPushButton { background-color: #1E3326; border: 1px solid #10B981; border-radius: 7px; padding: 6px; color: white; }
+        QSlider::groove:horizontal { height: 6px; background: #080D0A; border-radius: 3px; border: 1px solid #264032; }
+        QSlider::handle:horizontal { background: #00F0FF; width: 16px; margin: -5px 0; border-radius: 8px; }
     """)
     w = ESP32BoxWindow()
     w.show()
