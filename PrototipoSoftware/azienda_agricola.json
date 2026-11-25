@@ -1,5 +1,166 @@
 {
-  "fields": {},
+  "fields": {
+    "Campo Nord - Podere": {
+      "coords_utm": [
+        [
+          514853.4959404657,
+          5034536.796248703
+        ],
+        [
+          515166.17428724974,
+          5034548.652835379
+        ],
+        [
+          515150.08368730155,
+          5034737.479001878
+        ],
+        [
+          514837.41471241653,
+          5034725.623190605
+        ],
+        [
+          514853.4959404657,
+          5034536.796248703
+        ]
+      ],
+      "history": [
+        {
+          "date": "2026-11-25 16:46",
+          "work": "Giro 2 - Lavorazione Base + Rilievo (Giro 2: Passate Base + Rilievo)",
+          "mode_type": "FIRST_WORK_SURVEY",
+          "tractor": "John Deere 6155R",
+          "tool": "Barra Diserbo Gaspardo (6.0m)",
+          "distance_m": 9410.2,
+          "turns_count": 69,
+          "climb_m": 490.1,
+          "fuel": "32.4 L",
+          "saved": "3.2 L"
+        },
+        {
+          "date": "2026-11-25 16:46",
+          "work": "Giro 3 - Lavorazione Ottimizzata 3D (Giro 3: Ottimizzata 3D + Ostacoli)",
+          "mode_type": "OPTIMIZED_WORK_3D",
+          "tractor": "John Deere 6155R",
+          "tool": "Barra Diserbo Gaspardo (6.0m)",
+          "distance_m": 9399.9,
+          "turns_count": 63,
+          "climb_m": 490.0,
+          "fuel": "27.5 L",
+          "saved": "8.1 L"
+        },
+        {
+          "date": "2026-11-25 16:47",
+          "work": "Lavorazione Classica Capezzagna (Classica (Capezzagna))",
+          "mode_type": "HEADLAND_WORK",
+          "tractor": "John Deere 6155R",
+          "tool": "Barra Diserbo Gaspardo (6.0m)",
+          "distance_m": 10030.0,
+          "turns_count": 58,
+          "climb_m": 542.9,
+          "fuel": "35.6 L",
+          "saved": "0.0 L"
+        }
+      ],
+      "obstacles": [
+        {
+          "x": 514936.44757339824,
+          "y": 5034652.2560832845,
+          "radius": 5.0,
+          "type": "Albero"
+        },
+        {
+          "x": 515122.2452040975,
+          "y": 5034721.036895788,
+          "radius": 3.5,
+          "type": "Traliccio"
+        },
+        {
+          "x": 514960.5408355994,
+          "y": 5034611.536058457,
+          "radius": 4.2,
+          "type": "Masso/Pozzo"
+        }
+      ],
+      "relief": 1.35
+    },
+    "Campo Est - Le Vigne": {
+      "coords_utm": [
+        [
+          515243.622720344,
+          5034848.802315497
+        ],
+        [
+          515282.1684751593,
+          5035071.0901793605
+        ],
+        [
+          515477.5378753855,
+          5035093.787866156
+        ],
+        [
+          515485.683402322,
+          5034960.49136549
+        ],
+        [
+          515243.622720344,
+          5034848.802315497
+        ]
+      ],
+      "history": [
+        {
+          "date": "2026-11-25 17:13",
+          "work": "Giro 2 - Lavorazione Base + Rilievo (Giro 2: Ottimizzata Base + Rilievo)",
+          "mode_type": "FIRST_WORK_SURVEY",
+          "tractor": "John Deere 6155R",
+          "tool": "Barra Diserbo Gaspardo (6.0m)",
+          "distance_m": 6138.0,
+          "turns_count": 65,
+          "climb_m": 292.2,
+          "fuel": "23.0 L",
+          "saved": "0.6 L"
+        },
+        {
+          "date": "2026-11-25 17:13",
+          "work": "Giro 3 - Lavorazione Ottimizzata 3D (Giro 3: Ottimizzata 3D + Ostacoli)",
+          "mode_type": "OPTIMIZED_WORK_3D",
+          "tractor": "John Deere 6155R",
+          "tool": "Barra Diserbo Gaspardo (6.0m)",
+          "distance_m": 6263.4,
+          "turns_count": 44,
+          "climb_m": 284.7,
+          "fuel": "18.6 L",
+          "saved": "5.0 L"
+        },
+        {
+          "date": "2026-11-25 17:14",
+          "work": "Lavorazione Classica Capezzagna (Classica (Capezzagna))",
+          "mode_type": "HEADLAND_WORK",
+          "tractor": "John Deere 6155R",
+          "tool": "Barra Diserbo Gaspardo (6.0m)",
+          "distance_m": 6204.8,
+          "turns_count": 48,
+          "climb_m": 305.5,
+          "fuel": "23.6 L",
+          "saved": "0.0 L"
+        }
+      ],
+      "obstacles": [
+        {
+          "x": 515264.60526975174,
+          "y": 5034876.683576365,
+          "radius": 5.0,
+          "type": "Albero"
+        },
+        {
+          "x": 515393.854093535,
+          "y": 5034988.100973444,
+          "radius": 3.5,
+          "type": "Traliccio"
+        }
+      ],
+      "relief": 1.45
+    }
+  },
   "tools": {
     "Barra Diserbo Gaspardo": {
       "width": 6.0

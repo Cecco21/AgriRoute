@@ -8,7 +8,7 @@ import numpy as np
 from pyproj import Transformer
 from shapely.geometry import Polygon, LineString, MultiLineString, Point
 from shapely.affinity import rotate
-from shapely.ops import nearest_points
+from shapely.ops import nearest_points, unary_union
 
 from PyQt6.QtCore import Qt, QTimer, QPointF, QThread, pyqtSignal, QRectF
 from PyQt6.QtGui import (
@@ -60,7 +60,86 @@ class ESPCommandListener(QThread):
         self.wait()
 
 
-class FieldPhysics:
+class WorldPhysics:
+    """Simula il mondo reale (ostacoli fisici + rilievo altimetrico 3D) e il comportamento del trattore."""
+
+    @staticmethod
+    def get_elevation(x, y, relief_scale=1.35):
+        if relief_scale <= 0.01:
+            return 0.0
+        z = (
+            12.0 * math.sin(x * 0.008) * math.cos(y * 0.008)
+            + 6.5 * math.sin((x + y) * 0.015)
+            + 3.0 * math.cos(x * 0.025 - y * 0.02)
+        )
+        return (z + 18.0) * relief_scale
+
+    @staticmethod
+    def analyze_kinematics(pts_xy, relief_scale):
+        if len(pts_xy) < 2:
+            return 0.0, 0.0, 0, 0.0
+
+        dist_m = 0.0
+        climb_m = 0.0
+        turns_count = 0
+        total_turn_deg = 0.0
+
+        sampled = [pts_xy[0]]
+        acc = 0.0
+        for i in range(1, len(pts_xy)):
+            d = math.hypot(pts_xy[i][0] - pts_xy[i - 1][0], pts_xy[i][1] - pts_xy[i - 1][1])
+            dist_m += d
+            acc += d
+            if acc >= 2.5 or i == len(pts_xy) - 1:
+                sampled.append(pts_xy[i])
+                acc = 0.0
+
+        if relief_scale > 0.01:
+            prev_z = WorldPhysics.get_elevation(pts_xy[0][0], pts_xy[0][1], relief_scale)
+            for x, y in pts_xy[1:]:
+                z = WorldPhysics.get_elevation(x, y, relief_scale)
+                if z > prev_z:
+                    climb_m += (z - prev_z)
+                prev_z = z
+
+        in_turn = False
+        for i in range(1, len(sampled) - 1):
+            v1x = sampled[i][0] - sampled[i - 1][0]
+            v1y = sampled[i][1] - sampled[i - 1][1]
+            v2x = sampled[i + 1][0] - sampled[i][0]
+            v2y = sampled[i + 1][1] - sampled[i][1]
+            n1 = math.hypot(v1x, v1y)
+            n2 = math.hypot(v2x, v2y)
+            if n1 > 0.1 and n2 > 0.1:
+                dot = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (n1 * n2)))
+                ang_deg = math.degrees(math.acos(dot))
+                if ang_deg > 18.0:
+                    total_turn_deg += ang_deg
+                if ang_deg > 38.0:
+                    if not in_turn:
+                        turns_count += 1
+                        in_turn = True
+                else:
+                    in_turn = False
+
+        return round(dist_m, 1), round(climb_m, 1), turns_count, round(total_turn_deg, 1)
+
+    @staticmethod
+    def _energy_score(dist_m, climb_m, turns_count, turn_angle_deg, mode_type="OPTIMIZED_WORK_3D"):
+        if dist_m <= 0.0:
+            return float("inf")
+        if mode_type == "OPTIMIZED_WORK_3D":
+            avg_speed_kmh, sec_per_turn, deg_factor = 8.4, 7.5, 0.035
+        elif mode_type == "FIRST_WORK_SURVEY":
+            avg_speed_kmh, sec_per_turn, deg_factor = 7.7, 11.5, 0.055
+        else:
+            avg_speed_kmh, sec_per_turn, deg_factor = 7.5, 14.0, 0.065
+
+        work_hours = (dist_m / 1000.0) / avg_speed_kmh
+        turn_hours = ((turns_count * sec_per_turn) + (turn_angle_deg * deg_factor)) / 3600.0
+        slope_multiplier = 1.0 + ((climb_m / max(dist_m, 1.0)) * 3.2)
+        return (work_hours + turn_hours) * 18.0 * slope_multiplier
+
     @staticmethod
     def _get_safe_inner_poly(poly, margin):
         if not poly.is_valid:
@@ -77,43 +156,47 @@ class FieldPhysics:
         return safe
 
     @staticmethod
-    def _clamp_inside(pt_arr, safe_poly):
-        p_chk = Point(float(pt_arr[0]), float(pt_arr[1]))
-        if not safe_poly.covers(p_chk):
-            _, snapped = nearest_points(p_chk, safe_poly)
-            return np.array([snapped.x, snapped.y], dtype=float)
-        return pt_arr
+    def _build_free_area(safe_poly, obstacles=None, width=5.0, extra_buffer=1.2):
+        if not obstacles:
+            return safe_poly
+        discs = [Point(o["x"], o["y"]).buffer(o["radius"] + (width / 2.0) + extra_buffer) for o in obstacles]
+        no_go_union = unary_union(discs)
+        free_area = safe_poly.difference(no_go_union)
+        if free_area.is_empty or free_area.area < 10.0:
+            return safe_poly
+        return free_area
 
     @staticmethod
-    def _connect_waypoints_inside(waypoints, safe_poly, obstacles=None, width=5.0):
-        """Collega i punti garantendo che nessun segmento di raccordo attraversi rientranze esterne."""
+    def _clamp_inside(pt_arr, safe_poly, free_area=None):
+        p_chk = Point(float(pt_arr[0]), float(pt_arr[1]))
+        if free_area is not None and not free_area.covers(p_chk):
+            _, snapped = nearest_points(p_chk, free_area)
+            p_chk = snapped
+        if not safe_poly.covers(p_chk):
+            _, snapped = nearest_points(p_chk, safe_poly)
+            p_chk = snapped
+        return np.array([float(p_chk.x), float(p_chk.y)], dtype=float)
+
+    @staticmethod
+    def _connect_waypoints_inside(waypoints, safe_poly, obstacles=None, width=5.0, blind_evasion=False):
         if not waypoints:
             return []
 
+        extra_buf = 2.6 if blind_evasion else 1.2
+        free_area = WorldPhysics._build_free_area(safe_poly, obstacles=obstacles, width=width, extra_buffer=extra_buf)
         ring = safe_poly.exterior
         ring_len = ring.length
         dense_pts = [waypoints[0]]
 
         def avoid_obstacles(pt_xy):
             adj = np.array([pt_xy[0], pt_xy[1]], dtype=float)
-            if obstacles:
-                for obs in obstacles:
-                    oc = np.array([obs["x"], obs["y"]])
-                    safe_d = obs["radius"] + (width / 2.0) + 1.5
-                    vec = adj - oc
-                    d = np.linalg.norm(vec)
-                    if d < safe_d:
-                        push = vec / d if d > 1e-4 else np.array([1.0, 0.0])
-                        adj = oc + push * safe_d
-            return FieldPhysics._clamp_inside(adj, safe_poly)
+            return WorldPhysics._clamp_inside(adj, safe_poly, free_area)
 
         for i in range(len(waypoints) - 1):
             p1 = waypoints[i]
             p2 = waypoints[i + 1]
             seg = LineString([p1, p2])
 
-            # Se il segmento attraversa una rientranza concava uscendo da safe_poly,
-            # seguiamo il bordo interno di safe_poly lungo l'arco più corto
             if not safe_poly.buffer(0.05).covers(seg) and ring_len > 1.0:
                 d1 = ring.project(Point(p1))
                 d2 = ring.project(Point(p2))
@@ -141,7 +224,7 @@ class FieldPhysics:
         return dense_pts
 
     @staticmethod
-    def generate_hidden_obstacles(poly):
+    def generate_world_obstacles(poly):
         minx, miny, maxx, maxy = poly.bounds
         obs_types = [("Albero", 5.0), ("Traliccio", 3.5), ("Masso/Pozzo", 4.2)]
         obs_list = []
@@ -158,16 +241,17 @@ class FieldPhysics:
 
     @staticmethod
     def build_perimeter_trajectory(poly, width=5.0):
-        inset = FieldPhysics._get_safe_inner_poly(poly, (width / 2.0) + 2.5)
+        inset = WorldPhysics._get_safe_inner_poly(poly, (width / 2.0) + 2.5)
         coords = list(inset.exterior.coords)
         waypoints = [(float(x), float(y)) for x, y in coords]
-        return FieldPhysics._connect_waypoints_inside(waypoints, inset, obstacles=None, width=width)
+        return WorldPhysics._connect_waypoints_inside(waypoints, inset, obstacles=None, width=width)
 
     @staticmethod
     def build_headland_trajectory(poly, width=5.0, obstacles=None):
-        """Metodo Classico: 2 giri completi di capezzagna lungo il confine + passate interne sequenziali."""
-        safe_poly = FieldPhysics._get_safe_inner_poly(poly, (width / 2.0) + 2.5)
-        waypoints = []
+        """Riferimento Classico (2 giri capezzagna + passate sequenziali) senza tagliare il campo in diagonale."""
+        safe_poly = WorldPhysics._get_safe_inner_poly(poly, (width / 2.0) + 2.5)
+        free_area = WorldPhysics._build_free_area(safe_poly, obstacles=obstacles, width=width)
+        dense_pts = []
 
         for ring_idx in range(2):
             ring_poly = poly.buffer(-width * (ring_idx + 0.5) - 2.5)
@@ -176,13 +260,26 @@ class FieldPhysics:
             polys = [ring_poly] if isinstance(ring_poly, Polygon) else list(ring_poly.geoms)
             for p in polys:
                 if isinstance(p, Polygon) and not p.is_empty:
+                    ring_wps = []
                     for x, y in p.exterior.coords:
-                        pt = FieldPhysics._clamp_inside(np.array([x, y], dtype=float), safe_poly)
-                        waypoints.append((float(pt[0]), float(pt[1])))
+                        pt = WorldPhysics._clamp_inside(np.array([x, y], dtype=float), safe_poly, free_area)
+                        ring_wps.append((float(pt[0]), float(pt[1])))
+                    if ring_wps:
+                        if dense_pts:
+                            bridge = WorldPhysics._connect_waypoints_inside(
+                                [dense_pts[-1], ring_wps[0]], safe_poly, obstacles=obstacles, width=width
+                            )
+                            dense_pts.extend(bridge[1:])
+                        seg_pts = WorldPhysics._connect_waypoints_inside(
+                            ring_wps, safe_poly, obstacles=obstacles, width=width
+                        )
+                        dense_pts.extend(seg_pts[1:] if dense_pts else seg_pts)
 
         inner_poly = poly.buffer(-width * 2.0 - 2.5)
         if inner_poly.is_empty:
-            return FieldPhysics._connect_waypoints_inside(waypoints, safe_poly, obstacles=obstacles, width=width)
+            return dense_pts
+        if not isinstance(inner_poly, Polygon):
+            inner_poly = max(inner_poly.geoms, key=lambda g: g.area)
 
         centroid = inner_poly.centroid
         min_rect = inner_poly.minimum_rotated_rectangle
@@ -206,55 +303,121 @@ class FieldPhysics:
                         swaths_rot.append(g)
 
         swaths = [rotate(s, angle_rad, use_radians=True, origin=centroid) for s in swaths_rot]
+        inner_wps = []
+        last_pt = None
+
         for i, line in enumerate(swaths):
             c = list(line.coords)
-            ordered_c = c[::-1] if i % 2 == 1 else c
-            for x, y in ordered_c:
-                pt = FieldPhysics._clamp_inside(np.array([x, y], dtype=float), safe_poly)
-                waypoints.append((float(pt[0]), float(pt[1])))
+            if last_pt is not None:
+                d_start = math.hypot(c[0][0] - last_pt[0], c[0][1] - last_pt[1])
+                d_end = math.hypot(c[-1][0] - last_pt[0], c[-1][1] - last_pt[1])
+                ordered_c = c[::-1] if d_end < d_start else c
+            else:
+                ordered_c = c[::-1] if i % 2 == 1 else c
 
-        return FieldPhysics._connect_waypoints_inside(waypoints, safe_poly, obstacles=obstacles, width=width)
+            for x, y in ordered_c:
+                pt = WorldPhysics._clamp_inside(np.array([x, y], dtype=float), inner_poly, free_area)
+                inner_wps.append((float(pt[0]), float(pt[1])))
+                last_pt = pt
+
+        if inner_wps:
+            if dense_pts:
+                entry_bridge = WorldPhysics._connect_segments_along_boundary(
+                    [dense_pts[-1], inner_wps[0]], inner_poly, obstacles=obstacles, width=width
+                ) if hasattr(WorldPhysics, "_connect_segments_along_boundary") else WorldPhysics._connect_waypoints_inside(
+                    [dense_pts[-1], inner_wps[0]], inner_poly, obstacles=obstacles, width=width
+                )
+                dense_pts.extend(entry_bridge[1:])
+            inner_dense = WorldPhysics._connect_waypoints_inside(
+                inner_wps, inner_poly, obstacles=obstacles, width=width
+            )
+            dense_pts.extend(inner_dense[1:] if dense_pts else inner_dense)
+
+        return dense_pts
 
     @staticmethod
-    def build_work_trajectory(poly, width=5.0, obstacles=None):
-        """Metodo Ottimizzato AgriRoute: corsie alterne allineate al lato lungo senza mai uscire dal campo."""
-        safe_poly = FieldPhysics._get_safe_inner_poly(poly, (width / 2.0) + 2.5)
+    def _rows_for_angle(safe_poly, width, angle_rad):
         centroid = safe_poly.centroid
-        min_rect = safe_poly.minimum_rotated_rectangle
-        rect_coords = list(min_rect.exterior.coords)
-        edge_vectors = [np.array(rect_coords[i + 1]) - np.array(rect_coords[i]) for i in range(4)]
-        longest_vec = edge_vectors[np.argmax([np.linalg.norm(v) for v in edge_vectors])]
-        angle_rad = np.arctan2(longest_vec[1], longest_vec[0])
-
         rot_poly = rotate(safe_poly, -angle_rad, use_radians=True, origin=centroid)
         minx, miny, maxx, maxy = rot_poly.bounds
         y_coords = np.arange(miny + width * 0.25, maxy, width)
         if len(y_coords) == 0:
             y_coords = np.array([(miny + maxy) / 2.0])
 
-        swaths_rot = []
+        swaths_by_row = []
         for y in y_coords:
             inter = rot_poly.intersection(LineString([(minx - 300, y), (maxx + 300, y)]))
+            row_lines = []
             if isinstance(inter, LineString) and not inter.is_empty:
-                swaths_rot.append(inter)
+                row_lines.append(rotate(inter, angle_rad, use_radians=True, origin=centroid))
             elif isinstance(inter, MultiLineString):
                 for g in inter.geoms:
                     if not g.is_empty and g.length > 0.5:
-                        swaths_rot.append(g)
+                        row_lines.append(rotate(g, angle_rad, use_radians=True, origin=centroid))
+            if row_lines:
+                swaths_by_row.append(row_lines)
+        return swaths_by_row
 
-        swaths = [rotate(s, angle_rad, use_radians=True, origin=centroid) for s in swaths_rot]
-        ordered = []
-        for i, line in enumerate(swaths[0::2] + swaths[1::2]):
-            c = list(line.coords)
-            ordered.append(c[::-1] if i % 2 == 1 else c)
+    @staticmethod
+    def build_alternating_trajectory(poly, width=5.0, obstacles=None, relief_scale=1.35, full_3d_optimized=False):
+        """
+        Genera le traiettorie alterne (1,3,5... / ...6,4,2) con lo stesso identico algoritmo di agriRoute5.py:
+        - Se full_3d_optimized=False (Giro 2): calcola il percorso ottimizzato base (senza ostacoli) e aggira
+          eventuali ostacoli incontrati in campo rilevandoli.
+        - Se full_3d_optimized=True (Giro 3): coincide al centimetro con le passate consigliate 3D + ostacoli.
+        """
+        safe_poly = WorldPhysics._get_safe_inner_poly(poly, (width / 2.0) + 2.5)
+        free_area = WorldPhysics._build_free_area(
+            safe_poly, obstacles=obstacles, width=width, extra_buffer=(1.2 if full_3d_optimized else 2.6)
+        )
 
-        waypoints = []
-        for swath in ordered:
-            for x, y in swath:
-                pt = FieldPhysics._clamp_inside(np.array([x, y], dtype=float), safe_poly)
-                waypoints.append((float(pt[0]), float(pt[1])))
+        min_rect = safe_poly.minimum_rotated_rectangle
+        rect_coords = list(min_rect.exterior.coords)
+        edge_vectors = [np.array(rect_coords[i + 1]) - np.array(rect_coords[i]) for i in range(4)]
+        longest_vec = edge_vectors[np.argmax([np.linalg.norm(v) for v in edge_vectors])]
+        base_angle_rad = float(np.arctan2(longest_vec[1], longest_vec[0]))
 
-        return FieldPhysics._connect_waypoints_inside(waypoints, safe_poly, obstacles=obstacles, width=width)
+        def simulate_rows_cost(angle_candidate, is_blind):
+            rows = WorldPhysics._rows_for_angle(safe_poly, width, angle_candidate)
+            if not rows:
+                return float("inf"), []
+            sel_rows = rows[0::2] + rows[1::2][::-1]
+            wps = []
+            l_pt = None
+            for r_lines in sel_rows:
+                if l_pt is not None:
+                    sf = np.array(r_lines[0].coords[0])
+                    el = np.array(r_lines[-1].coords[-1])
+                    if np.linalg.norm(el - l_pt) < np.linalg.norm(sf - l_pt):
+                        r_lines = [LineString(list(seg.coords)[::-1]) for seg in reversed(r_lines)]
+                for seg in r_lines:
+                    for x, y in seg.coords:
+                        pt = WorldPhysics._clamp_inside(np.array([x, y], dtype=float), safe_poly, free_area)
+                        wps.append((float(pt[0]), float(pt[1])))
+                        l_pt = pt
+            traj_pts = WorldPhysics._connect_waypoints_inside(
+                wps, safe_poly, obstacles=obstacles, width=width, blind_evasion=is_blind
+            )
+            if len(traj_pts) < 2:
+                return float("inf"), traj_pts
+            d_m, c_m, t_cnt, t_deg = WorldPhysics.analyze_kinematics(traj_pts, relief_scale)
+            mode_tag = "FIRST_WORK_SURVEY" if is_blind else "OPTIMIZED_WORK_3D"
+            eff_cost = WorldPhysics._energy_score(d_m, c_m, t_cnt, t_deg, mode_type=mode_tag)
+            return eff_cost, traj_pts
+
+        if not full_3d_optimized:
+            _, traj = simulate_rows_cost(base_angle_rad, is_blind=True)
+            return traj
+
+        best_cost = float("inf")
+        best_traj = []
+        for deg_off in range(-45, 50, 15):
+            cand_ang = base_angle_rad + math.radians(deg_off)
+            cost, traj_cand = simulate_rows_cost(cand_ang, is_blind=False)
+            if cost < best_cost:
+                best_cost = cost
+                best_traj = traj_cand
+        return best_traj
 
 
 class TractorFieldCanvas(QWidget):
@@ -370,7 +533,6 @@ class TractorFieldCanvas(QWidget):
         def to_scr(x, y):
             return QPointF(sx0 + (x - cx) * scale, sy0 - (y - cy) * scale)
 
-        # Griglia topografica GPS
         p.setPen(QPen(QColor(34, 197, 94, 30), 1))
         for gx in np.linspace(cx - span * 0.85, cx + span * 0.85, 12):
             p.drawLine(to_scr(gx, cy - span * 0.85), to_scr(gx, cy + span * 0.85))
@@ -387,7 +549,6 @@ class TractorFieldCanvas(QWidget):
         p.setPen(QPen(QColor("#10B981"), 2.2))
         p.drawPolygon(poly_q)
 
-        # Solchi agricoli
         p.save()
         clip_path = QPainterPath()
         clip_path.addPolygon(poly_q)
@@ -428,8 +589,8 @@ class TractorFieldCanvas(QWidget):
 class ESP32BoxWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("📡 SCATOLA MAGNETICA ESP32 (Sensore GPS/IMU Passivo sul Trattore)")
-        self.resize(1040, 650)
+        self.setWindowTitle("📡 SCATOLA MAGNETICA ESP32 — Simulatore Mondo Reale & Sensore Passivo")
+        self.resize(1060, 660)
 
         self.virtual_fields = self._load_virtual_fields()
         self.random_counter = len(self.virtual_fields)
@@ -443,10 +604,10 @@ class ESP32BoxWindow(QMainWindow):
         left = QVBoxLayout()
         left.setSpacing(8)
 
-        grp_cfg = QGroupBox("1. Selezione Campo & Velocità Sensore")
+        grp_cfg = QGroupBox("1. Mondo Reale (Campi & Ostacoli Esistenti)")
         gl = QVBoxLayout(grp_cfg)
 
-        gl.addWidget(QLabel("Campo da percorrere:"))
+        gl.addWidget(QLabel("Campo nel mondo reale:"))
         field_row = QHBoxLayout()
         self.combo_field = QComboBox()
         self.combo_field.addItems(list(self.virtual_fields.keys()))
@@ -467,12 +628,15 @@ class ESP32BoxWindow(QMainWindow):
         field_row.addWidget(self.btn_delete_field)
         gl.addLayout(field_row)
 
-        self.btn_random_field = QPushButton("🎲 Genera Nuovo Campo Casuale")
+        self.btn_random_field = QPushButton("🎲 Genera Nuovo Campo nel Mondo")
         self.btn_random_field.setStyleSheet("background-color: #0284C7; color: white; font-weight: bold; padding: 6px 10px; border: none;")
         self.btn_random_field.clicked.connect(self.generate_random_field)
         gl.addWidget(self.btn_random_field)
 
-        lbl_passive = QLabel("ℹ️ Nota Hardware: La scatola registra solo tracce GPS, ostacoli e altimetria (veicolo e attrezzo vengono associati in App allo scarico).")
+        lbl_passive = QLabel(
+            "🌍 Simulazione Mondo: I campi e gli ostacoli rossi esistono già nella realtà, "
+            "ma l'App AgriRoute li scopre progressivamente man mano che esegui i 3 giri."
+        )
         lbl_passive.setWordWrap(True)
         lbl_passive.setStyleSheet("color: #9CA3AF; font-size: 11px;")
         gl.addWidget(lbl_passive)
@@ -486,28 +650,28 @@ class ESP32BoxWindow(QMainWindow):
 
         left.addWidget(grp_cfg)
 
-        grp_ops = QGroupBox("2. Registrazioni Scatola ESP32 in Campo")
+        grp_ops = QGroupBox("2. Sequenza di Apprendimento (3 Giri)")
         go = QVBoxLayout(grp_ops)
 
-        self.btn_perim = QPushButton("1️⃣ Registra Perimetro Campo Nuovo")
+        self.btn_perim = QPushButton("1️⃣ Giro 1: Mappa Perimetro (Invia solo Confine)")
         self.btn_perim.setStyleSheet("background-color: #00F0FF; color: #05100A; font-weight: bold; padding: 8px; border: none;")
         self.btn_perim.clicked.connect(self.run_perimeter)
         go.addWidget(self.btn_perim)
 
-        self.btn_headland = QPushButton("🔄 Lavorazione CLASSICA (2 Giri Capezzagna + Sequenziali)")
-        self.btn_headland.setStyleSheet("background-color: #A855F7; color: white; font-weight: bold; padding: 8px; border: none;")
-        self.btn_headland.clicked.connect(self.run_headland_classic)
-        go.addWidget(self.btn_headland)
-
-        self.btn_unopt = QPushButton("2️⃣ Lavorazione NON Ottimizzata (+ Rilievo Ostacoli/3D)")
+        self.btn_unopt = QPushButton("2️⃣ Giro 2: Lavora Passate Base (1,3,5) + Rileva Ostacoli/3D")
         self.btn_unopt.setStyleSheet("background-color: #10B981; color: #05100A; font-weight: bold; padding: 8px; border: none;")
-        self.btn_unopt.clicked.connect(self.run_unoptimized)
+        self.btn_unopt.clicked.connect(self.run_first_work_survey)
         go.addWidget(self.btn_unopt)
 
-        self.btn_opt = QPushButton("3️⃣ Lavorazione OTTIMIZZATA (Su Passate App)")
+        self.btn_opt = QPushButton("3️⃣ Giro 3: Lavora Ottimizzata 3D (Ostacoli + Pendenze Note)")
         self.btn_opt.setStyleSheet("background-color: #38BDF8; color: #05100A; font-weight: bold; padding: 8px; border: none;")
-        self.btn_opt.clicked.connect(self.run_optimized)
+        self.btn_opt.clicked.connect(self.run_optimized_3d)
         go.addWidget(self.btn_opt)
+
+        self.btn_headland = QPushButton("🔄 Riferimento Classico (2 Giri Capezzagna + Sequenziali)")
+        self.btn_headland.setStyleSheet("background-color: #A855F7; color: white; font-weight: bold; padding: 7px; border: none;")
+        self.btn_headland.clicked.connect(self.run_headland_classic)
+        go.addWidget(self.btn_headland)
 
         left.addWidget(grp_ops)
 
@@ -517,7 +681,7 @@ class ESP32BoxWindow(QMainWindow):
         self.list_flash = QListWidget()
         gm.addWidget(self.list_flash)
 
-        self.btn_send_home = QPushButton("🏠 Rientra in Azienda (Invia Dati all'App)")
+        self.btn_send_home = QPushButton("🏠 Rientra in Azienda (Scarica Dati in AgriRoute)")
         self.btn_send_home.setStyleSheet("background-color: #F97316; color: white; font-weight: bold; padding: 9px; border: none;")
         self.btn_send_home.clicked.connect(self.transmit_to_home_app)
         gm.addWidget(self.btn_send_home)
@@ -549,8 +713,8 @@ class ESP32BoxWindow(QMainWindow):
         f2 = make_poly([(45.4670, 9.1950), (45.4690, 9.1955), (45.4692, 9.1980), (45.4680, 9.1981)])
 
         return {
-            "Campo Nord - Podere": {"poly": f1, "obstacles": FieldPhysics.generate_hidden_obstacles(f1), "relief": 1.35},
-            "Campo Est - Le Vigne": {"poly": f2, "obstacles": FieldPhysics.generate_hidden_obstacles(f2), "relief": 1.45},
+            "Campo Nord - Podere": {"poly": f1, "obstacles": WorldPhysics.generate_world_obstacles(f1), "relief": 1.35},
+            "Campo Est - Le Vigne": {"poly": f2, "obstacles": WorldPhysics.generate_world_obstacles(f2), "relief": 1.45},
         }
 
     def _save_virtual_fields(self):
@@ -616,7 +780,7 @@ class ESP32BoxWindow(QMainWindow):
         reply = QMessageBox.question(
             self,
             "Conferma Eliminazione Campo",
-            f"Sei sicuro di voler eliminare '{fname}' dalla scatola ESP32?",
+            f"Sei sicuro di voler eliminare '{fname}'?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -653,7 +817,7 @@ class ESP32BoxWindow(QMainWindow):
 
         self.virtual_fields[new_name] = {
             "poly": poly,
-            "obstacles": FieldPhysics.generate_hidden_obstacles(poly),
+            "obstacles": WorldPhysics.generate_world_obstacles(poly),
             "relief": round(float(np.random.uniform(1.1, 1.6)), 2),
         }
 
@@ -679,7 +843,7 @@ class ESP32BoxWindow(QMainWindow):
             return
 
         finfo = self.virtual_fields[fname]
-        traj = FieldPhysics.build_perimeter_trajectory(finfo["poly"], 5.0)
+        traj = WorldPhysics.build_perimeter_trajectory(finfo["poly"], 5.0)
 
         self.current_sim_payload = {
             "packet_type": "PERIMETER",
@@ -687,7 +851,65 @@ class ESP32BoxWindow(QMainWindow):
             "coords_utm": list(finfo["poly"].exterior.coords),
             "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         }
-        self.canvas.start_run(finfo["poly"], traj, [], "#00F0FF")
+        self.canvas.start_run(finfo["poly"], traj, finfo["obstacles"], "#00F0FF")
+
+    def run_first_work_survey(self):
+        fname = self.combo_field.currentText()
+        if not fname or fname not in self.virtual_fields:
+            QMessageBox.warning(self, "Nessun Campo", "Seleziona o genera prima un campo.")
+            return
+
+        finfo = self.virtual_fields[fname]
+        obs = finfo["obstacles"]
+        relief = finfo["relief"]
+        traj = WorldPhysics.build_alternating_trajectory(
+            finfo["poly"], 5.0, obstacles=obs, relief_scale=relief, full_3d_optimized=False
+        )
+        dist_m, climb_m, turns_cnt, turn_deg = WorldPhysics.analyze_kinematics(traj, relief)
+
+        self.current_sim_payload = {
+            "packet_type": "FIRST_WORK_SURVEY",
+            "field_name": fname,
+            "coords_utm": list(finfo["poly"].exterior.coords),
+            "obstacles": obs,
+            "relief": relief,
+            "ref_width": 5.0,
+            "distance_m": dist_m,
+            "climb_m": climb_m,
+            "turns_count": turns_cnt,
+            "turn_angle_deg": turn_deg,
+            "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        }
+        self.canvas.start_run(finfo["poly"], traj, obs, "#10B981")
+
+    def run_optimized_3d(self):
+        fname = self.combo_field.currentText()
+        if not fname or fname not in self.virtual_fields:
+            QMessageBox.warning(self, "Nessun Campo", "Seleziona o genera prima un campo.")
+            return
+
+        finfo = self.virtual_fields[fname]
+        obs = finfo["obstacles"]
+        relief = finfo["relief"]
+        traj = WorldPhysics.build_alternating_trajectory(
+            finfo["poly"], 5.0, obstacles=obs, relief_scale=relief, full_3d_optimized=True
+        )
+        dist_m, climb_m, turns_cnt, turn_deg = WorldPhysics.analyze_kinematics(traj, relief)
+
+        self.current_sim_payload = {
+            "packet_type": "OPTIMIZED_WORK_3D",
+            "field_name": fname,
+            "coords_utm": list(finfo["poly"].exterior.coords),
+            "obstacles": obs,
+            "relief": relief,
+            "ref_width": 5.0,
+            "distance_m": dist_m,
+            "climb_m": climb_m,
+            "turns_count": turns_cnt,
+            "turn_angle_deg": turn_deg,
+            "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        }
+        self.canvas.start_run(finfo["poly"], traj, obs, "#38BDF8")
 
     def run_headland_classic(self):
         fname = self.combo_field.currentText()
@@ -697,63 +919,24 @@ class ESP32BoxWindow(QMainWindow):
 
         finfo = self.virtual_fields[fname]
         obs = finfo["obstacles"]
-        traj = FieldPhysics.build_headland_trajectory(finfo["poly"], 5.0, obstacles=obs)
-        total_dist_m = float(LineString(traj).length) if len(traj) > 1 else 0.0
+        relief = finfo["relief"]
+        traj = WorldPhysics.build_headland_trajectory(finfo["poly"], 5.0, obstacles=obs)
+        dist_m, climb_m, turns_cnt, turn_deg = WorldPhysics.analyze_kinematics(traj, relief)
 
         self.current_sim_payload = {
             "packet_type": "HEADLAND_WORK",
             "field_name": fname,
             "coords_utm": list(finfo["poly"].exterior.coords),
             "obstacles": obs,
-            "relief": finfo["relief"],
-            "distance_m": total_dist_m,
+            "relief": relief,
+            "ref_width": 5.0,
+            "distance_m": dist_m,
+            "climb_m": climb_m,
+            "turns_count": turns_cnt,
+            "turn_angle_deg": turn_deg,
             "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         }
         self.canvas.start_run(finfo["poly"], traj, obs, "#C084FC")
-
-    def run_unoptimized(self):
-        fname = self.combo_field.currentText()
-        if not fname or fname not in self.virtual_fields:
-            QMessageBox.warning(self, "Nessun Campo", "Seleziona o genera prima un campo.")
-            return
-
-        finfo = self.virtual_fields[fname]
-        obs = finfo["obstacles"]
-        traj = FieldPhysics.build_work_trajectory(finfo["poly"], 5.0, obstacles=obs)
-        total_dist_m = float(LineString(traj).length) if len(traj) > 1 else 0.0
-
-        self.current_sim_payload = {
-            "packet_type": "UNOPTIMIZED_WORK",
-            "field_name": fname,
-            "coords_utm": list(finfo["poly"].exterior.coords),
-            "obstacles": obs,
-            "relief": finfo["relief"],
-            "distance_m": total_dist_m,
-            "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-        }
-        self.canvas.start_run(finfo["poly"], traj, obs, "#10B981")
-
-    def run_optimized(self):
-        fname = self.combo_field.currentText()
-        if not fname or fname not in self.virtual_fields:
-            QMessageBox.warning(self, "Nessun Campo", "Seleziona o genera prima un campo.")
-            return
-
-        finfo = self.virtual_fields[fname]
-        obs = finfo["obstacles"]
-        traj = FieldPhysics.build_work_trajectory(finfo["poly"], 5.0, obstacles=obs)
-        total_dist_m = float(LineString(traj).length) if len(traj) > 1 else 0.0
-
-        self.current_sim_payload = {
-            "packet_type": "OPTIMIZED_WORK",
-            "field_name": fname,
-            "coords_utm": list(finfo["poly"].exterior.coords),
-            "obstacles": obs,
-            "relief": finfo["relief"],
-            "distance_m": total_dist_m,
-            "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-        }
-        self.canvas.start_run(finfo["poly"], traj, obs, "#38BDF8")
 
     def on_sim_finished(self):
         if self.current_sim_payload:
@@ -781,7 +964,7 @@ class ESP32BoxWindow(QMainWindow):
         QMessageBox.information(
             self,
             "Trasmissione Completata",
-            f"📡 {sent_count} pacchetti grezzi inviati all'App Aziendale!\nAssocia veicolo e attrezzo direttamente nell'App.",
+            f"📡 {sent_count} pacchetti inviati ad AgriRoute!\nAssocia veicolo e attrezzo nell'App.",
         )
 
     def clear_flash(self):
@@ -795,13 +978,19 @@ class ESP32BoxWindow(QMainWindow):
             ptype = pkt["packet_type"]
             fname = pkt["field_name"]
             if ptype == "PERIMETER":
-                self.list_flash.addItem(f"🗺️ [PERIMETRO GPS] {fname}")
-            elif ptype == "HEADLAND_WORK":
-                self.list_flash.addItem(f"🔄 [CAPEZZAGNA 2 GIRI + SEQUENZIALI] {fname}")
-            elif ptype == "UNOPTIMIZED_WORK":
-                self.list_flash.addItem(f"🚜 [TRACCIA NON OTTIMIZZATA] {fname} (+{len(pkt['obstacles'])} ostacoli + 3D)")
+                self.list_flash.addItem(f"1️⃣ [GIRO 1 - PERIMETRO] {fname}")
+            elif ptype == "FIRST_WORK_SURVEY":
+                self.list_flash.addItem(
+                    f"2️⃣ [GIRO 2 - RILIEVO] {fname} ({pkt.get('distance_m', 0):.0f} m, +{pkt.get('climb_m', 0):.0f} m disl.)"
+                )
+            elif ptype == "OPTIMIZED_WORK_3D":
+                self.list_flash.addItem(
+                    f"3️⃣ [GIRO 3 - OTTIMIZZATA 3D] {fname} ({pkt.get('distance_m', 0):.0f} m, +{pkt.get('climb_m', 0):.0f} m disl.)"
+                )
             else:
-                self.list_flash.addItem(f"🏆 [TRACCIA OTTIMIZZATA] {fname}")
+                self.list_flash.addItem(
+                    f"🔄 [CLASSICA CAPEZZAGNA] {fname} ({pkt.get('distance_m', 0):.0f} m, +{pkt.get('climb_m', 0):.0f} m disl.)"
+                )
 
     def _save_flash(self):
         with open(ESP_FLASH_FILE, "w") as f:
