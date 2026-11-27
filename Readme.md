@@ -13,14 +13,14 @@
 **Luca Biasco** • **Lorenzo Amorosa** • **Francesco Moretti** • **Emanuele Coacci** • **Davide Gianessi**
 
 ---
-
-</div>
 ### 🎓 Contesto Accademico
 
 **Corso:** Gestione dell'Innovazione dei Progetti  
 **Docente:** Prof. Laura Toschi  
 **Università:** Alma Mater Studiorum - Università di Bologna  
 **Anno Accademico:** 2026/2027
+</div>
+
 
 ## ✨ Caratteristiche Principali
 
