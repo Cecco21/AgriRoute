@@ -39,4 +39,9 @@
 1. **Installazione delle dipendenze:** con Python 3.10+ installato, posiziona il file `requirements.txt` nella cartella principale ed esegui da terminale:
    ```bash
    pip install -r requirements.txt
-2. **Avvio dei due moduli:** apri due terminali nella cartella del progetto ed esegui in parallelo 
+2. **Avvio dei due moduli:** apri due terminali nella cartella del progetto ed esegui in parallelo
+   ```bash
+   python agriRoute.py
+   python scatola.py
+3. **Simulazione in campo:** nella finestra `scatola5.py` seleziona o genera un campo casuale ed esegui una registrazione (Registra Perimetro o Lavorazione Ottimizzata).
+4. **Trasmissione e analisi in azienda:** premi Rientra in Azienda (Invia Dati all'App) per inviare i pacchetti via socket UDP locale; su `agriRoute5.py` associa trattore e attrezzo, visualizza il percorso nella scheda Campo Dedicato 3D e verifica i litri risparmiati nello Storico.
