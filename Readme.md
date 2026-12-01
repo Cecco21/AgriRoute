@@ -23,9 +23,20 @@
 
 
 ## ✨ Caratteristiche Principali
+- **Ottimizzazione geometrica dei percorsi:** calcola automaticamente le passate parallele allineate al lato più lungo dell'appezzamento (corsie alterne), minimizzando le manovre a vuoto a fondo campo e riducendo i consumi di carburante.
+- **Rilievo ostacoli e terreno 3D:** acquisisce perimetri, ostacoli fissi (alberi, tralicci, pozzi) e dislivelli altimetrici, generando traiettorie sicure con deviazione automatica attorno agli ingombri.
+- **Visualizzazione interattiva 2D e 3D:** offre una mappa satellitare aziendale 2D e una vista dedicata 3D con inclinazione, rotazione, zoom e simulazione animata del trattore al lavoro.
+- **Gestione flotta e registro storico:** consente di associare trattori (con relativo consumo orario) e attrezzi (con larghezza operativa) a ogni intervento, calcolando distanza, dislivello, litri consumati e risparmio ottenuto rispetto alla lavorazione classica a capezzagna.
+- **Emulatore hardware integrato:** include il modulo `scatola.py` per simulare la raccolta dati in campo della scatola magnetica ESP32 e lo scarico pacchetti via Wi-Fi verso l'applicazione aziendale.
 
 ## 🛠️ Tecnologie
+- **Linguaggio:** Python 3.10+
+- **Interfaccia grafica (GUI):** PyQt6
+- **Calcolo geometrico e geospaziale:** Shapely, PyProj (conversione coordinate WGS84 / UTM), NumPy
+- **Comunicazione e persistenza:** Socket UDP su rete locale (sincronizzazione tra simulatore ESP32 e dashboard) e database locali in formato JSON (`azienda_agricola.json`, `esp32_fields_db.json`, `esp32_flash_memory.json`)
 
 ## 🚀 Installazione e Utilizzo
-
-### 💻 Installazione
+1. **Installazione delle dipendenze:** con Python 3.10+ installato, posiziona il file `requirements.txt` nella cartella principale ed esegui da terminale:
+   ```bash
+   pip install -r requirements.txt
+2. **Avvio dei due moduli:** apri due terminali nella cartella del progetto ed esegui in parallelo 
