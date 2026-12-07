@@ -1048,7 +1048,7 @@ class MainAppWindow(QMainWindow):
         self.setMinimumSize(1024, 650)
 
         base_dir = os.path.dirname(os.path.abspath(__file__))
-        self.logo_path = os.path.join(base_dir, "logo.png")
+        self.logo_path = os.path.join(base_dir, "../Immagini/Logo_AgriRoute.png")
         if not os.path.exists(self.logo_path):
             png_files = [f for f in os.listdir(base_dir) if f.lower().endswith(".png")]
             if png_files:
