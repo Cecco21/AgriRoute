@@ -3,6 +3,8 @@ import json
 import socket
 import os
 import math
+import uuid
+from datetime import datetime
 import numpy as np
 from shapely.geometry import Polygon, LineString, MultiLineString, Point
 from shapely.affinity import rotate
@@ -11,11 +13,11 @@ from shapely.ops import nearest_points, unary_union
 from PyQt6.QtCore import Qt, QTimer, QPointF, QThread, pyqtSignal, QRectF
 from PyQt6.QtGui import (
     QPainter, QColor, QPen, QBrush, QPolygonF, QPixmap, QIcon, QFont,
-    QLinearGradient, QRadialGradient, QPainterPath
+    QLinearGradient, QRadialGradient, QPainterPath, QShortcut, QKeySequence
 )
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QComboBox, QDoubleSpinBox, QLineEdit, QSlider, QPushButton, QGroupBox,
+    QLabel, QComboBox, QDoubleSpinBox, QSpinBox, QLineEdit, QSlider, QPushButton, QGroupBox,
     QTabWidget, QInputDialog, QTableWidget, QTableWidgetItem, QHeaderView, QMessageBox,
     QAbstractItemView, QSplitter, QScrollArea, QFrame, QDialog, QFormLayout, QDialogButtonBox
 )
@@ -35,13 +37,20 @@ COLOR_PASS_GOLD = "#FACC15"      # Passate Ritorno (...6a, 4a, 2a)
 COLOR_PASS_MINT = "#34D399"
 COLOR_ESP_ORANGE = "#F97316"
 
+TOOL_CATEGORIES = [
+    "Irrorazione / Diserbo",
+    "Diserbo Meccanico",
+    "Lavorazione Terreno",
+    "Semina"
+]
+
 
 class AssignMachineryDialog(QDialog):
     """Finestra che compare allo scarico dati ESP32 per associare veicolo, attrezzo e lavorazione."""
     def __init__(self, pkt, tractors_db, tools_db, default_tractor=None, default_tool=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("📥 Dati Ricevuti da Scatola ESP32 — Associa Mezzi")
-        self.setMinimumWidth(450)
+        self.setMinimumWidth(460)
 
         ptype = pkt.get("packet_type")
         fname = pkt.get("field_name", "Campo")
@@ -278,25 +287,26 @@ class RouteAdvisorEngine:
         if dist_m <= 0.0:
             return 0.0
 
+        # Parametri calibrati per risparmi realistici (~8-14% ottimizzata vs classica)
         if mode_type == "OPTIMIZED_WORK_3D":
-            avg_speed_kmh = 8.4
-            sec_per_turn = 7.5
-            deg_factor = 0.035
+            avg_speed_kmh = 8.2
+            sec_per_turn = 7.0
+            deg_factor = 0.030
         elif mode_type == "FIRST_WORK_SURVEY":
-            avg_speed_kmh = 7.7
-            sec_per_turn = 11.5
-            deg_factor = 0.055
+            avg_speed_kmh = 7.9
+            sec_per_turn = 9.0
+            deg_factor = 0.042
         else:  # HEADLAND_WORK (Classica)
-            avg_speed_kmh = 7.5
-            sec_per_turn = 14.0
-            deg_factor = 0.065
+            avg_speed_kmh = 7.8
+            sec_per_turn = 10.5
+            deg_factor = 0.050
 
         work_hours = (dist_m / 1000.0) / avg_speed_kmh
         turn_hours = ((turns_count * sec_per_turn) + (turn_angle_deg * deg_factor)) / 3600.0
         total_hours = work_hours + turn_hours
 
         slope_ratio = climb_m / max(dist_m, 1.0)
-        slope_multiplier = 1.0 + (slope_ratio * 3.2)
+        slope_multiplier = 1.0 + (slope_ratio * 2.4)
 
         return round(total_hours * cons_lh * slope_multiplier, 1)
 
@@ -339,7 +349,6 @@ class RouteAdvisorEngine:
 
     @staticmethod
     def _connect_segments_along_boundary(waypoints, safe_poly, free_area):
-        """Collega due punti seguendo il perimetro interno senza mai tagliare il campo in diagonale."""
         if not waypoints:
             return []
         ring = safe_poly.exterior
@@ -521,6 +530,26 @@ class RouteAdvisorEngine:
         return best_res
 
     @staticmethod
+    def compute_giro2_base_kinematics(field_poly, working_width, obstacles=None, relief_scale=0.0):
+        """Giro 2 (Ottimizzata Base): orientamento base senza ottimizzazione preventiva 3D."""
+        _, _, base_m, base_climb, base_turns, base_deg = RouteAdvisorEngine.compute_advised_passes(
+            field_poly, working_width, obstacles=None, relief_scale=relief_scale
+        )
+        n_obs = len(obstacles) if obstacles else 0
+        if n_obs > 0:
+            obs_detour_m = sum(math.pi * (o.get("radius", 2.0) + working_width * 0.5) * 1.4 for o in obstacles)
+            base_m = round(base_m + obs_detour_m, 1)
+            base_turns += n_obs * 2
+            base_deg = round(base_deg + (n_obs * 145.0), 1)
+            if relief_scale > 0.01:
+                base_climb = round(base_climb * 1.07, 1)
+        elif relief_scale > 0.01:
+            base_m = round(base_m * 1.015, 1)
+            base_climb = round(base_climb * 1.06, 1)
+            base_turns += 2
+        return base_m, base_climb, base_turns, base_deg
+
+    @staticmethod
     def compute_classic_kinematics(field_poly, working_width, obstacles=None, relief_scale=0.0):
         safe_poly = RouteAdvisorEngine._get_safe_inner_poly(field_poly, (working_width / 2.0) + 2.5)
         _, free_area = RouteAdvisorEngine._build_safe_no_go_zone(safe_poly, working_width, obstacles)
@@ -606,6 +635,7 @@ class RouteAdvisorEngine:
 
 
 class MapCanvas(QWidget):
+    """Canvas 2D/3D originale senza caching pesante, con passate coperte colorate di rosso."""
     def __init__(self, is_global_view=False, parent=None):
         super().__init__(parent)
         self.is_global_view = is_global_view
@@ -614,6 +644,7 @@ class MapCanvas(QWidget):
         self.advised_paths = []
         self.trajectory = []
         self.working_width = 6.0
+        self.tool_category = "Lavorazione Terreno"
         self.tilt_deg = 0.0 if is_global_view else 46.0
         self.yaw_deg = 0.0 if is_global_view else -22.0
         self.relief_scale = 0.0
@@ -627,7 +658,7 @@ class MapCanvas(QWidget):
         self.current_step = 0
         self.covered_polygons = []
         self.step_increment = 15
-        self.speed_ms = 10
+        self.speed_ms = 16
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.advance_preview)
 
@@ -687,25 +718,26 @@ class MapCanvas(QWidget):
 
     def set_speed(self, speed_val):
         if speed_val <= 10:
-            self.speed_ms = 40 - (speed_val * 3)
+            self.speed_ms = max(25, 130 - speed_val * 10)
             self.step_increment = 1
         elif speed_val <= 30:
-            self.speed_ms = 10
-            self.step_increment = speed_val - 9
+            self.speed_ms = 16
+            self.step_increment = max(2, int((speed_val - 10) * 1.4))
         else:
-            self.speed_ms = 1
-            self.step_increment = (speed_val - 29) * 3
+            self.speed_ms = 16
+            self.step_increment = int(28 + (speed_val - 30) * 3.0)
 
         if self.timer.isActive():
             self.timer.setInterval(self.speed_ms)
 
-    def update_view(self, all_fields, active_name, advised_paths, trajectory, width, relief):
+    def update_view(self, all_fields, active_name, advised_paths, trajectory, width, relief, tool_category="Lavorazione Terreno"):
         field_changed = (active_name != self.active_field_name)
         self.all_fields = all_fields
         self.active_field_name = active_name
         self.advised_paths = advised_paths
         self.trajectory = trajectory
         self.working_width = width
+        self.tool_category = tool_category
         self.relief_scale = 0.0 if self.is_global_view else relief
         self.current_step = 0
         self.covered_polygons = []
@@ -716,34 +748,35 @@ class MapCanvas(QWidget):
         self.update()
 
     def start_preview_animation(self):
-        if not self.is_global_view and self.trajectory:
+        if not self.is_global_view and len(self.trajectory) > 1:
             self.current_step = 0
             self.covered_polygons = []
             self.timer.start(self.speed_ms)
 
     def advance_preview(self):
-        total_steps = max(len(self.trajectory) - 1, 1)
-        if self.current_step < total_steps:
-            next_step = min(self.current_step + self.step_increment, total_steps)
+        if self.current_step < len(self.trajectory) - 1:
+            next_step = min(self.current_step + self.step_increment, len(self.trajectory) - 1)
+            hw = self.working_width / 2.0
+
             for s in range(self.current_step, next_step):
-                p1 = self.trajectory[s]
-                p2 = self.trajectory[s + 1]
-                direction = p2[:2] - p1[:2]
-                dist = np.linalg.norm(direction)
-                if dist > 0:
-                    norm_dir = direction / dist
-                    perp_dir = np.array([-norm_dir[1], norm_dir[0]])
-                    hw = self.working_width / 2.0
-                    l1, r1 = p1[:2] + perp_dir * hw, p1[:2] - perp_dir * hw
-                    l2, r2 = p2[:2] + perp_dir * hw, p2[:2] - perp_dir * hw
+                p1, p2 = self.trajectory[s][:2], self.trajectory[s + 1][:2]
+                vec = p2 - p1
+                dist = np.linalg.norm(vec)
+                if dist > 1e-6:
+                    norm = vec / dist
+                    perp = np.array([-norm[1], norm[0]])
+                    l1 = p1 + perp * hw
+                    r1 = p1 - perp * hw
+                    l2 = p2 + perp * hw
+                    r2 = p2 - perp * hw
                     band_3d = [
                         (l1[0], l1[1], RouteAdvisorEngine.get_elevation(l1[0], l1[1], self.relief_scale)),
                         (r1[0], r1[1], RouteAdvisorEngine.get_elevation(r1[0], r1[1], self.relief_scale)),
                         (r2[0], r2[1], RouteAdvisorEngine.get_elevation(r2[0], r2[1], self.relief_scale)),
                         (l2[0], l2[1], RouteAdvisorEngine.get_elevation(l2[0], l2[1], self.relief_scale)),
                     ]
-                    z_curr = RouteAdvisorEngine.get_elevation(p2[0], p2[1], self.relief_scale)
-                    self.covered_polygons.append((band_3d, np.array([p2[0], p2[1], z_curr]), direction))
+                    self.covered_polygons.append(band_3d)
+
             self.current_step = next_step
             self.update()
         else:
@@ -860,29 +893,28 @@ class MapCanvas(QWidget):
         cx_s = (self.width() / 2.0) + self.pan_offset.x()
         cy_s = (self.height() / 2.0) + (28 if (not self.is_global_view and self.tilt_deg > 10) else 0) + self.pan_offset.y()
 
-        def proj(x, y, z=None):
+        def proj(x, y, z=0.0):
             if self.is_global_view:
                 return QPointF(cx_s + (x - cx_w) * base_scale, cy_s - (y - cy_w) * base_scale)
-            if z is None:
-                z = RouteAdvisorEngine.get_elevation(x, y, self.relief_scale)
             dx, dy = x - cx_w, y - cy_w
             rx = dx * cos_y - dy * sin_y
             ry = dx * sin_y + dy * cos_y
             return QPointF(cx_s + rx * base_scale, cy_s - (ry * cos_t + z * sin_t * 1.8) * base_scale)
 
-        grid_span = span * max(1.2, 1.5 / max(self.zoom_factor, 0.25))
         painter.setPen(QPen(QColor(34, 197, 94, 32), 1))
-        for gx in np.linspace(cx_w - grid_span, cx_w + grid_span, 18):
-            pts = [proj(gx, gy, 0.0) for gy in np.linspace(cy_w - grid_span, cy_w + grid_span, 18)]
-            for i in range(len(pts) - 1):
-                painter.drawLine(pts[i], pts[i + 1])
-        for gy in np.linspace(cy_w - grid_span, cy_w + grid_span, 18):
-            pts = [proj(gx, gy, 0.0) for gx in np.linspace(cx_w - grid_span, cx_w + grid_span, 18)]
-            for i in range(len(pts) - 1):
-                painter.drawLine(pts[i], pts[i + 1])
+        grid_span = span * max(1.2, 1.5 / max(self.zoom_factor, 0.25))
+        gx_vals = np.linspace(cx_w - grid_span, cx_w + grid_span, 18)
+        gy_vals = np.linspace(cy_w - grid_span, cy_w + grid_span, 18)
+        for gx in gx_vals:
+            pts_g = [proj(gx, gy, 0.0) for gy in gy_vals]
+            for i in range(len(pts_g) - 1):
+                painter.drawLine(pts_g[i], pts_g[i + 1])
+        for gy in gy_vals:
+            pts_g = [proj(gx, gy, 0.0) for gx in gx_vals]
+            for i in range(len(pts_g) - 1):
+                painter.drawLine(pts_g[i], pts_g[i + 1])
 
         active_clip_path = None
-
         for name, f_data in self.all_fields.items():
             if not self.is_global_view and name != self.active_field_name:
                 continue
@@ -899,10 +931,6 @@ class MapCanvas(QWidget):
                     painter.drawPolygon(QPolygonF([pts_3d[i], pts_3d[i + 1], base_pts[i + 1], base_pts[i]]))
 
             poly_q = QPolygonF(pts_3d)
-            if is_act:
-                active_clip_path = QPainterPath()
-                active_clip_path.addPolygon(poly_q)
-
             grad_field = QLinearGradient(poly_q.boundingRect().topLeft(), poly_q.boundingRect().bottomRight())
             if is_act:
                 grad_field.setColorAt(0.0, QColor("#29472B"))
@@ -916,10 +944,13 @@ class MapCanvas(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawPolygon(poly_q)
 
+            clip_p = QPainterPath()
+            clip_p.addPolygon(poly_q)
+            if is_act:
+                active_clip_path = clip_p
+
             painter.save()
-            clip_path = QPainterPath()
-            clip_path.addPolygon(poly_q)
-            painter.setClipPath(clip_path)
+            painter.setClipPath(clip_p)
             painter.setPen(QPen(QColor(134, 239, 172, 22), 1))
             brect = poly_q.boundingRect()
             for sy in np.arange(brect.top(), brect.bottom(), 5.0):
@@ -927,9 +958,8 @@ class MapCanvas(QWidget):
             painter.restore()
 
             border_color = QColor(COLOR_PASS_CYAN if is_act else COLOR_LEAF_GREEN)
-            glow_pen = QPen(QColor(border_color.red(), border_color.green(), border_color.blue(), 65), 6.0)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(glow_pen)
+            painter.setPen(QPen(QColor(border_color.red(), border_color.green(), border_color.blue(), 65), 6.0))
             painter.drawPolygon(poly_q)
 
             painter.setPen(QPen(border_color, 2.2 if is_act else 1.5))
@@ -950,7 +980,7 @@ class MapCanvas(QWidget):
                 st_txt = f"Ottimizzato 3D ({n_obs} ostacoli)" if (n_obs > 0 or f_data.get("relief", 0.0) > 0.01) else "Solo perimetro (Giro 1)"
                 painter.setFont(QFont("Segoe UI", 8))
                 painter.setPen(QPen(QColor(COLOR_PASS_CYAN if n_obs > 0 else COLOR_PASS_MINT)))
-                painter.drawText(int(pc.x() - 60), int(pc.y() + 12), f"{poly.area / 10000.0:.2f} ha • {st_txt}")
+                painter.drawText(int(pc.x() - 60), int(pc.y() + 12), f"{f_data['poly'].area / 10000.0:.2f} ha • {st_txt}")
 
         if not self.is_global_view and active_clip_path is not None:
             painter.save()
@@ -960,30 +990,23 @@ class MapCanvas(QWidget):
                 has_survey = bool(self.all_fields.get(self.active_field_name, {}).get("obstacles")) or (
                     self.all_fields.get(self.active_field_name, {}).get("relief", 0.0) > 0.01
                 )
-
+                line_style = Qt.PenStyle.SolidLine if has_survey else Qt.PenStyle.DashLine
                 for path_3d, dir_tag in self.advised_paths:
-                    scr_pts = [proj(px, py, pz) for px, py, pz in path_3d]
-                    if len(scr_pts) > 1:
-                        poly_path = QPolygonF(scr_pts)
-                        line_c = QColor(COLOR_PASS_CYAN) if dir_tag == "OUT" else QColor(COLOR_PASS_GOLD)
-                        glow_c = QColor(line_c.red(), line_c.green(), line_c.blue(), 45)
-                        painter.setPen(QPen(glow_c, 5.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                        painter.drawPolyline(poly_path)
-                        painter.setPen(
-                            QPen(
-                                line_c,
-                                2.2,
-                                Qt.PenStyle.SolidLine if has_survey else Qt.PenStyle.DashLine,
-                                Qt.PenCapStyle.RoundCap,
-                            )
-                        )
-                        painter.drawPolyline(poly_path)
+                    if len(path_3d) > 1:
+                        lc = QColor(COLOR_PASS_CYAN if dir_tag == "OUT" else COLOR_PASS_GOLD)
+                        p2d = [proj(px, py, pz) for px, py, pz in path_3d]
+                        painter.setPen(QPen(QColor(lc.red(), lc.green(), lc.blue(), 45), 5.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                        for i in range(len(p2d) - 1):
+                            painter.drawLine(p2d[i], p2d[i + 1])
+                        painter.setPen(QPen(lc, 2.2, line_style, Qt.PenCapStyle.RoundCap))
+                        for i in range(len(p2d) - 1):
+                            painter.drawLine(p2d[i], p2d[i + 1])
 
             if self.covered_polygons:
-                painter.setBrush(QBrush(QColor(239, 68, 68, 125)))
                 painter.setPen(Qt.PenStyle.NoPen)
-                for band_3d, _, _ in self.covered_polygons:
-                    painter.drawPolygon(QPolygonF([proj(pt[0], pt[1], pt[2]) for pt in band_3d]))
+                painter.setBrush(QBrush(QColor(239, 68, 68, 135)))
+                for band_3d in self.covered_polygons:
+                    painter.drawPolygon(QPolygonF([proj(bx, by, bz) for bx, by, bz in band_3d]))
 
             painter.restore()
 
@@ -1001,11 +1024,11 @@ class MapCanvas(QWidget):
 
                 if not self.is_global_view:
                     p_base = proj(ox, oy, oz)
-                    otype = obs.get("type", "Albero")
-                    if otype == "Albero":
+                    if obs.get("type", "Albero") == "Albero":
+                        p_mid = proj(ox, oy, oz + 5.0)
                         p_top = proj(ox, oy, oz + 9.0)
                         painter.setPen(QPen(QColor("#78350F"), 4))
-                        painter.drawLine(p_base, proj(ox, oy, oz + 5.0))
+                        painter.drawLine(p_base, p_mid)
                         rad_px = max(9, int(r * base_scale * 0.9))
                         painter.setBrush(QBrush(QColor("#16A34A")))
                         painter.setPen(QPen(QColor("#052E16"), 1.5))
@@ -1015,27 +1038,29 @@ class MapCanvas(QWidget):
                         painter.setPen(QPen(QColor("#CBD5E1"), 3))
                         painter.drawLine(p_base, p_top)
 
-        if not self.is_global_view and self.covered_polygons:
-            _, last_pos, direction = self.covered_polygons[-1]
-            tx, ty, tz = last_pos[0], last_pos[1], last_pos[2]
-            norm_d = direction / (np.linalg.norm(direction) + 1e-6)
-            perp_d = np.array([-norm_d[1], norm_d[0]])
+        if not self.is_global_view and self.current_step > 0 and self.current_step < len(self.trajectory):
+            curr = self.trajectory[self.current_step]
+            prev = self.trajectory[max(0, self.current_step - 1)]
+            vec = curr[:2] - prev[:2]
+            dist = np.linalg.norm(vec)
+            norm = (vec / dist) if dist > 1e-6 else np.array([1.0, 0.0])
+            perp = np.array([-norm[1], norm[0]])
             hw = self.working_width / 2.0
+            tz = curr[2] if len(curr) >= 3 else RouteAdvisorEngine.get_elevation(curr[0], curr[1], self.relief_scale)
 
-            rear_x = tx - norm_d[0] * 2.2
-            rear_y = ty - norm_d[1] * 2.2
-            b_left = proj(rear_x + perp_d[0] * hw, rear_y + perp_d[1] * hw, tz + 0.7)
-            b_right = proj(rear_x - perp_d[0] * hw, rear_y - perp_d[1] * hw, tz + 0.7)
+            rear_xy = curr[:2] - norm * 2.2
+            b_left = proj(rear_xy[0] + perp[0] * hw, rear_xy[1] + perp[1] * hw, tz + 0.7)
+            b_right = proj(rear_xy[0] - perp[0] * hw, rear_xy[1] - perp[1] * hw, tz + 0.7)
 
-            p_chassis = proj(tx, ty, tz + 1.0)
-            p_ahead = proj(tx + norm_d[0] * 3.0, ty + norm_d[1] * 3.0, tz + 1.0)
+            p_chassis = proj(curr[0], curr[1], tz + 1.0)
+            p_ahead = proj(curr[0] + norm[0] * 3.0, curr[1] + norm[1] * 3.0, tz + 1.0)
             heading_deg = math.degrees(math.atan2(p_ahead.y() - p_chassis.y(), p_ahead.x() - p_chassis.x()))
 
             self._draw_tractor_sprite(painter, p_chassis, heading_deg, b_left, b_right)
 
         painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
         painter.setPen(QColor(COLOR_PASS_MINT))
-        legend = "Ciano: Andata (1,3,5...)  |  Giallo: Ritorno (...6,4,2)  |  Zoom: " + f"{self.zoom_factor:.2f}x"
+        legend = f"Ciano: Andata (1,3,5...)  |  Giallo: Ritorno (...6,4,2)  |  Zoom: {self.zoom_factor:.2f}x"
         painter.drawText(14, self.height() - 12, legend)
 
         self._draw_compass_rose(painter)
@@ -1061,6 +1086,7 @@ class MainAppWindow(QMainWindow):
         self.is_processing_dialog = False
         self.history_expanded = False
         self._saved_splitter_sizes = None
+        self._current_nb_is_spray = True
 
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.main_splitter.setHandleWidth(5)
@@ -1139,7 +1165,7 @@ class MainAppWindow(QMainWindow):
         self.lbl_route_info.setStyleSheet(f"color: {COLOR_PASS_MINT}; font-weight: bold;")
         gc.addWidget(self.lbl_route_info)
 
-        self.lbl_metrics = QLabel("Tracciato: 0 m | Svolte: 0 | Dislivello: +0 m | Consumo: 0.0 L")
+        self.lbl_metrics = QLabel("Tracciato: 0 m | Svolte: 0 | Dislivello: +0 m | Gasolio: 0.0 L")
         self.lbl_metrics.setStyleSheet(
             f"color: {COLOR_PASS_CYAN}; font-weight: bold; background-color: {COLOR_INPUT_DARK}; "
             f"padding: 8px; border-radius: 6px; border: 1px solid #223B2D;"
@@ -1237,46 +1263,8 @@ class MainAppWindow(QMainWindow):
         self.main_splitter.addWidget(center_panel)
 
         self.right_panel = QWidget()
-        self.right_panel.setMinimumWidth(290)
-        rl = QVBoxLayout(self.right_panel)
-        rl.setContentsMargins(4, 6, 6, 6)
-
-        grp_notebook = QGroupBox("📒 Quaderno di Campagna")
-        gn = QVBoxLayout(grp_notebook)
-        gn.setSpacing(10)
-
-        self.lbl_notebook_field = QLabel("Campo attivo: -")
-        self.lbl_notebook_field.setStyleSheet(f"color: {COLOR_PASS_CYAN}; font-weight: bold;")
-        gn.addWidget(self.lbl_notebook_field)
-
-        placeholder_frame = QFrame()
-        placeholder_frame.setStyleSheet(
-            f"background-color: {COLOR_INPUT_DARK}; "
-            "border: 1px dashed #264032; "
-            "border-radius: 10px;"
-        )
-        pl = QVBoxLayout(placeholder_frame)
-        pl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pl.setSpacing(8)
-
-        lbl_nb_title = QLabel("📒 Modulo Quaderno di Campagna")
-        lbl_nb_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_nb_title.setStyleSheet(f"color: {COLOR_PASS_MINT}; font-size: 14px; font-weight: bold; border: none;")
-        pl.addWidget(lbl_nb_title)
-
-        lbl_nb_sub = QLabel(
-            "Area predisposta per la registrazione colturale,\n"
-            "trattamenti, concimazioni e note agronomiche\n"
-            "del campo selezionato.\n\n"
-            "(Struttura dettagliata da definire)"
-        )
-        lbl_nb_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_nb_sub.setWordWrap(True)
-        lbl_nb_sub.setStyleSheet("color: #9CA3AF; font-size: 12px; border: none;")
-        pl.addWidget(lbl_nb_sub)
-
-        gn.addWidget(placeholder_frame, 1)
-        rl.addWidget(grp_notebook)
+        self.right_panel.setMinimumWidth(345)
+        self.setup_quaderno_campagna_panel()
         self.main_splitter.addWidget(self.right_panel)
 
         self.main_splitter.setStretchFactor(0, 2)
@@ -1292,6 +1280,564 @@ class MainAppWindow(QMainWindow):
         self.on_speed_changed(self.slider_speed.value())
         self.recalculate_advised_routes()
 
+    def setup_quaderno_campagna_panel(self):
+        rl = QVBoxLayout(self.right_panel)
+        rl.setContentsMargins(4, 6, 6, 6)
+
+        grp_notebook = QGroupBox("📒 Quaderno di Campagna (QdCA)")
+        gn = QVBoxLayout(grp_notebook)
+        gn.setSpacing(6)
+
+        self.lbl_notebook_field = QLabel("Campo attivo: -")
+        self.lbl_notebook_field.setStyleSheet(f"color: {COLOR_PASS_CYAN}; font-weight: bold;")
+        self.lbl_notebook_field.setWordWrap(True)
+        gn.addWidget(self.lbl_notebook_field)
+
+        sel_lbl = QLabel("Importa dati da intervento in Storico:")
+        sel_lbl.setStyleSheet(f"color: {COLOR_PASS_MINT}; font-weight: bold; font-size: 12px;")
+        gn.addWidget(sel_lbl)
+
+        self.combo_hist_source = QComboBox()
+        self.combo_hist_source.currentIndexChanged.connect(self.on_history_source_selected)
+        gn.addWidget(self.combo_hist_source)
+
+        self.lbl_nb_auto_summary = QLabel("Nessun intervento registrato nello storico.")
+        self.lbl_nb_auto_summary.setWordWrap(True)
+        self.lbl_nb_auto_summary.setStyleSheet(
+            f"color: #E5E7EB; background-color: {COLOR_INPUT_DARK}; padding: 7px; "
+            f"border-radius: 6px; border: 1px solid #264032; font-size: 12px;"
+        )
+        gn.addWidget(self.lbl_nb_auto_summary)
+
+        nb_scroll = QScrollArea()
+        nb_scroll.setWidgetResizable(True)
+        nb_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        nb_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        nb_form_widget = QWidget()
+        self.nb_form = QFormLayout(nb_form_widget)
+        self.nb_form.setContentsMargins(2, 4, 2, 2)
+        self.nb_form.setSpacing(6)
+
+        self.nb_crop = QLineEdit()
+        self.nb_crop.setPlaceholderText("Es. Mais, Frumento, Soia...")
+        self.nb_form.addRow("Coltura:", self.nb_crop)
+
+        self.nb_phenology = QLineEdit()
+        self.nb_phenology.setPlaceholderText("Es. 4-6 foglie, Semina, Pre-emergenza...")
+        self.nb_form.addRow("Fase Fenologica:", self.nb_phenology)
+
+        self.lbl_nb_target = QLabel("Avversità:")
+        self.nb_target = QLineEdit()
+        self.nb_target.setPlaceholderText("Es. Infestanti dicotiledoni, Giavone...")
+        self.nb_form.addRow(self.lbl_nb_target, self.nb_target)
+
+        self.lbl_nb_product = QLabel("Fitofarmaco:")
+        self.nb_product = QLineEdit()
+        self.nb_product.setPlaceholderText("Nome commerciale fitofarmaco...")
+        self.nb_form.addRow(self.lbl_nb_product, self.nb_product)
+
+        self.lbl_nb_dose = QLabel("Dose/ha:")
+        self.dose_widget = QWidget()
+        dose_row = QHBoxLayout(self.dose_widget)
+        dose_row.setContentsMargins(0, 0, 0, 0)
+        self.nb_dose = QDoubleSpinBox()
+        self.nb_dose.setRange(0.0, 2000.0)
+        self.nb_dose.setDecimals(2)
+        self.nb_dose.setValue(1.50)
+        self.nb_dose.valueChanged.connect(self._update_notebook_totals)
+        dose_row.addWidget(self.nb_dose)
+
+        self.nb_dose_unit = QComboBox()
+        self.nb_dose_unit.addItems(["L/ha", "kg/ha", "dosi/ha"])
+        self.nb_dose_unit.currentIndexChanged.connect(self._update_notebook_totals)
+        dose_row.addWidget(self.nb_dose_unit)
+        self.nb_form.addRow(self.lbl_nb_dose, self.dose_widget)
+
+        self.lbl_nb_phi = QLabel("Carenza:")
+        self.nb_phi_days = QSpinBox()
+        self.nb_phi_days.setRange(0, 180)
+        self.nb_phi_days.setValue(30)
+        self.nb_phi_days.setSuffix(" gg")
+        self.nb_form.addRow(self.lbl_nb_phi, self.nb_phi_days)
+
+        self.nb_weather = QLineEdit("Sereno, Vento < 2 m/s, 18°C")
+        self.nb_form.addRow("Meteo:", self.nb_weather)
+
+        self.nb_operator = QLineEdit()
+        self.nb_operator.setPlaceholderText("Operatore / N° Patentino...")
+        self.nb_form.addRow("Operatore:", self.nb_operator)
+
+        nb_scroll.setWidget(nb_form_widget)
+        gn.addWidget(nb_scroll, 2)
+
+        self.lbl_nb_calc = QLabel("Sup. netta: 0.00 ha")
+        self.lbl_nb_calc.setWordWrap(True)
+        self.lbl_nb_calc.setStyleSheet(
+            f"color: {COLOR_PASS_MINT}; font-weight: bold; background-color: {COLOR_INPUT_DARK}; "
+            f"padding: 6px; border-radius: 6px; border: 1px solid #223B2D; font-size: 12px;"
+        )
+        gn.addWidget(self.lbl_nb_calc)
+
+        btn_save_nb = QPushButton("💾 Conferma e Salva nel Quaderno")
+        btn_save_nb.setStyleSheet(
+            f"background-color: {COLOR_EMERALD_NEON}; color: #04120A; font-weight: bold; padding: 8px; border: none;"
+        )
+        btn_save_nb.clicked.connect(self.save_notebook_entry)
+        gn.addWidget(btn_save_nb)
+
+        lbl_reg = QLabel("Registrazioni QdCA salvate:")
+        lbl_reg.setStyleSheet("color: #9CA3AF; font-size: 12px;")
+        gn.addWidget(lbl_reg)
+
+        self.table_notebook = QTableWidget(0, 6)
+        self.table_notebook.setHorizontalHeaderLabels(
+            ["Data", "Coltura / Attività", "Prodotto", "Carenza", "Qtà Prodotto", ""]
+        )
+        nh = self.table_notebook.horizontalHeader()
+        nh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        nh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        nh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        nh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        nh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        nh.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self.table_notebook.verticalHeader().setVisible(False)
+        self.table_notebook.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.table_notebook.setWordWrap(True)
+        self.table_notebook.setAlternatingRowColors(True)
+        self.table_notebook.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table_notebook.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        gn.addWidget(self.table_notebook, 2)
+
+        sc_del_nb = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.table_notebook)
+        sc_del_nb.activated.connect(self._delete_selected_notebook_row)
+
+        rl.addWidget(grp_notebook)
+
+    def _infer_tool_category_from_label(self, tool_label):
+        for tk, tv in self.tools_db.items():
+            if tk in tool_label:
+                return tv.get("category", "Lavorazione Terreno")
+        low = tool_label.lower()
+        if "meccanic" in low:
+            return "Diserbo Meccanico"
+        if "diserb" in low or "barra" in low or "irror" in low:
+            return "Irrorazione / Diserbo"
+        if "semin" in low:
+            return "Semina"
+        return "Lavorazione Terreno"
+
+    def _get_tool_info_from_label(self, tool_label):
+        for tk, tv in self.tools_db.items():
+            if f"{tk} ({tv['width']}m)" == tool_label or tk in tool_label:
+                return tv
+        return {}
+
+    def _is_classic_operation(self, item):
+        mtype = item.get("mode_type", "")
+        work_lbl = item.get("work", "")
+        return (
+            mtype == "HEADLAND_WORK"
+            or "Classica" in work_lbl
+            or "Capezzagna" in work_lbl
+        )
+
+    def _is_giro2_operation(self, item):
+        mtype = item.get("mode_type", "")
+        work_lbl = item.get("work", "")
+        return (
+            mtype == "FIRST_WORK_SURVEY"
+            or "Giro 2" in work_lbl
+            or "Ottimizzata Base" in work_lbl
+        )
+
+    def _parse_first_float(self, val_str):
+        if not val_str or val_str == "-":
+            return 0.0
+        try:
+            token = str(val_str).replace("+", "").strip().split(" ")[0]
+            return float(token)
+        except ValueError:
+            return 0.0
+
+    def _refresh_history_source_combo(self, fname, select_hist_id=None):
+        self.combo_hist_source.blockSignals(True)
+        self.combo_hist_source.clear()
+        if fname not in self.fields_db:
+            self.combo_hist_source.blockSignals(False)
+            self.on_history_source_selected(0)
+            return
+
+        f_data = self.fields_db[fname]
+        hist = f_data.get("history", [])
+        nb_by_id = {e.get("hist_id"): e for e in f_data.get("notebook", []) if e.get("hist_id")}
+
+        for item in reversed(hist):
+            hid = item.get("id")
+            status_ico = "✅" if hid in nb_by_id else "⏳"
+            date_short = item.get("date", "-")
+            work_short = item.get("work", "-").split("(")[0].strip()
+            tool_short = item.get("tool", "-").split("(")[0].strip()
+            self.combo_hist_source.addItem(f"{status_ico} {date_short} • {work_short} ({tool_short})", hid)
+
+        if select_hist_id:
+            idx = self.combo_hist_source.findData(select_hist_id)
+            if idx >= 0:
+                self.combo_hist_source.setCurrentIndex(idx)
+
+        self.combo_hist_source.blockSignals(False)
+        self.on_history_source_selected(self.combo_hist_source.currentIndex())
+
+    def on_history_source_selected(self, idx):
+        fname = self.combo_fields.currentText()
+        if fname not in self.fields_db or self.combo_hist_source.count() == 0:
+            self.lbl_nb_auto_summary.setText(
+                "Nessun intervento presente nello Storico.\nScarica un giro da ESP32 per precompilare il Quaderno."
+            )
+            self._update_notebook_totals()
+            return
+
+        f_data = self.fields_db[fname]
+        hid = self.combo_hist_source.currentData()
+        hist_item = next((h for h in f_data.get("history", []) if h.get("id") == hid), None)
+        if not hist_item:
+            return
+
+        net_ha = self._get_current_net_area_ha(fname)
+        tool_lbl = hist_item.get("tool", "-")
+        cat = self._infer_tool_category_from_label(tool_lbl)
+        is_spray = (cat == "Irrorazione / Diserbo")
+        self._current_nb_is_spray = is_spray
+
+        self.lbl_nb_auto_summary.setText(
+            f"<b>Data/Ora:</b> {hist_item.get('date', '-')}<br>"
+            f"<b>Attività:</b> {hist_item.get('work', '-')}<br>"
+            f"<b>Mezzi:</b> {hist_item.get('tractor', '-')} + {tool_lbl}<br>"
+            f"<b>Superficie trattata/lavorata:</b> {net_ha:.2f} ha"
+        )
+
+        self.lbl_nb_target.setVisible(is_spray)
+        self.nb_target.setVisible(is_spray)
+        self.lbl_nb_product.setVisible(is_spray)
+        self.nb_product.setVisible(is_spray)
+        self.lbl_nb_dose.setVisible(is_spray)
+        self.dose_widget.setVisible(is_spray)
+        self.lbl_nb_phi.setVisible(is_spray)
+        self.nb_phi_days.setVisible(is_spray)
+
+        existing_nb = next((e for e in f_data.get("notebook", []) if e.get("hist_id") == hid), None)
+        if existing_nb:
+            self.nb_crop.setText(existing_nb.get("crop", ""))
+            self.nb_phenology.setText(existing_nb.get("phenology", ""))
+            if is_spray:
+                self.nb_target.setText(existing_nb.get("target", ""))
+                self.nb_product.setText(existing_nb.get("product", ""))
+                self.nb_dose.setValue(float(existing_nb.get("dose_val", 1.50)))
+                u_idx = self.nb_dose_unit.findText(existing_nb.get("dose_unit", "L/ha"))
+                if u_idx >= 0:
+                    self.nb_dose_unit.setCurrentIndex(u_idx)
+                self.nb_phi_days.setValue(int(existing_nb.get("phi_days", 30)))
+            else:
+                self.nb_target.clear()
+                self.nb_product.clear()
+                self.nb_dose.setValue(0.0)
+            self.nb_weather.setText(existing_nb.get("weather", ""))
+            if existing_nb.get("operator"):
+                self.nb_operator.setText(existing_nb.get("operator", ""))
+        else:
+            self.nb_target.clear()
+            self.nb_product.clear()
+            if is_spray:
+                self.nb_dose.setValue(1.50)
+                self.nb_dose_unit.setCurrentText("L/ha")
+            else:
+                self.nb_dose.setValue(0.0)
+
+            if not self.nb_operator.text().strip():
+                for e in reversed(f_data.get("notebook", [])):
+                    if e.get("operator") and e.get("operator") != "-":
+                        self.nb_operator.setText(e.get("operator"))
+                        break
+
+        self._update_notebook_totals()
+
+    def on_history_row_clicked(self, row, col):
+        fname = self.combo_fields.currentText()
+        if fname not in self.fields_db:
+            return
+        hist = self.fields_db[fname].get("history", [])
+        rev_idx = len(hist) - 1 - row
+        if 0 <= rev_idx < len(hist):
+            hid = hist[rev_idx].get("id")
+            if self.history_expanded:
+                self.toggle_expand_history()
+            self._refresh_history_source_combo(fname, select_hist_id=hid)
+
+    def _get_current_net_area_ha(self, fname):
+        if fname not in self.fields_db:
+            return 0.0
+        f_data = self.fields_db[fname]
+        area_m2 = f_data["poly"].area
+        obstacles = f_data.get("obstacles", [])
+        if obstacles:
+            obs_union = unary_union([Point(o["x"], o["y"]).buffer(o["radius"]) for o in obstacles])
+            net_poly = f_data["poly"].difference(obs_union)
+            if not net_poly.is_empty:
+                area_m2 = net_poly.area
+        return round(area_m2 / 10000.0, 2)
+
+    def _update_notebook_totals(self):
+        fname = self.combo_fields.currentText()
+        net_ha = self._get_current_net_area_ha(fname)
+        parts = [f"Sup. netta: {net_ha:.2f} ha"]
+
+        if self._current_nb_is_spray:
+            unit = self.nb_dose_unit.currentText().split("/")[0]
+            dose_v = self.nb_dose.value()
+            hid = self.combo_hist_source.currentData()
+            hist_item = None
+            if fname in self.fields_db:
+                hist_item = next((h for h in self.fields_db[fname].get("history", []) if h.get("id") == hid), None)
+
+            if hist_item is not None:
+                tot_prod, _ = self._compute_product_usage_and_savings(self.fields_db[fname], hist_item, dose_v, net_ha)
+            else:
+                tot_prod = round(net_ha * dose_v, 2)
+            parts.append(f"Prodotto: {tot_prod:.2f} {unit}")
+        else:
+            parts.append("Operazione meccanica / non di diserbo (nessun prodotto chimico)")
+
+        self.lbl_nb_calc.setText("  |  ".join(parts))
+
+    def _compute_product_usage_and_savings(self, f_data, hist_item, dose_val, net_ha):
+        tool_lbl = hist_item.get("tool", "")
+        cat = self._infer_tool_category_from_label(tool_lbl)
+        if cat != "Irrorazione / Diserbo" or dose_val <= 0.0:
+            return None, None
+
+        t_info = self._get_tool_info_from_label(tool_lbl)
+        tool_w = t_info.get("width", 6.0)
+        obstacles = f_data.get("obstacles", [])
+        relief = f_data.get("relief", 0.0)
+
+        classic_item = next(
+            (h for h in reversed(f_data.get("history", []))
+             if self._is_classic_operation(h) and h.get("tool") == tool_lbl),
+            None,
+        )
+        if classic_item and float(classic_item.get("distance_m", 0.0)) > 0.0:
+            c_dist = float(classic_item.get("distance_m", 0.0))
+            c_turns = int(classic_item.get("turns_count", 0))
+        else:
+            c_dist, _, c_turns, _ = RouteAdvisorEngine.compute_classic_kinematics(
+                f_data["poly"], tool_w, obstacles=obstacles, relief_scale=relief
+            )
+
+        _, _, opt3d_dist, _, opt3d_turns, _ = RouteAdvisorEngine.compute_advised_passes(
+            f_data["poly"], tool_w, obstacles=obstacles, relief_scale=relief
+        )
+
+        classic_extra_m = max(0.0, c_dist - opt3d_dist)
+        classic_waste_ha = ((classic_extra_m * tool_w * 0.65) + (max(c_turns, opt3d_turns) * (tool_w * tool_w * 0.22))) / 10000.0
+        classic_waste_ha = round(classic_waste_ha, 4)
+
+        classic_total_qty = round((net_ha + classic_waste_ha) * dose_val, 2)
+
+        if self._is_classic_operation(hist_item):
+            return classic_total_qty, 0.0
+
+        row_dist = float(hist_item.get("distance_m", 0.0))
+        row_turns = int(hist_item.get("turns_count", 0))
+        if row_dist <= 0.0:
+            row_dist = opt3d_dist
+        if row_turns <= 0:
+            row_turns = opt3d_turns
+
+        excess_over_3d_m = max(0.0, row_dist - opt3d_dist)
+        excess_turns = max(0, row_turns - opt3d_turns)
+        row_overlap_ha = ((excess_over_3d_m * tool_w * 0.50) + (excess_turns * (tool_w * tool_w * 0.18))) / 10000.0
+
+        if self._is_giro2_operation(hist_item):
+            min_giro2_overlap = max(
+                (len(obstacles) * (tool_w * tool_w * 0.45)) / 10000.0,
+                classic_waste_ha * 0.42,
+            )
+            row_overlap_ha = max(row_overlap_ha, min_giro2_overlap)
+
+        row_total_qty = round((net_ha + row_overlap_ha) * dose_val, 2)
+        saved_qty = round(classic_total_qty - row_total_qty, 2)
+        return row_total_qty, saved_qty
+
+    def save_notebook_entry(self):
+        fname = self.combo_fields.currentText()
+        if not fname or fname not in self.fields_db:
+            return
+        if self.combo_hist_source.count() == 0:
+            QMessageBox.warning(self, "Storico vuoto", "Non c'è alcun intervento nello Storico da registrare.")
+            return
+
+        crop = self.nb_crop.text().strip()
+        if not crop:
+            QMessageBox.warning(self, "Dato mancante", "Inserisci almeno la Coltura interessata.")
+            return
+
+        hid = self.combo_hist_source.currentData()
+        f_data = self.fields_db[fname]
+        hist_item = next((h for h in f_data.get("history", []) if h.get("id") == hid), None)
+        if not hist_item:
+            return
+
+        net_ha = self._get_current_net_area_ha(fname)
+        tool_lbl = hist_item.get("tool", "")
+        is_spray = (self._infer_tool_category_from_label(tool_lbl) == "Irrorazione / Diserbo")
+        operator_str = self.nb_operator.text().strip() or "-"
+
+        if is_spray:
+            unit = self.nb_dose_unit.currentText().split("/")[0]
+            dose_v = self.nb_dose.value()
+            prod_name = self.nb_product.text().strip() or "Prodotto non spec."
+            tot_prod_val, saved_prod_val = self._compute_product_usage_and_savings(f_data, hist_item, dose_v, net_ha)
+
+            prod_qty_str = f"{tot_prod_val:.2f} {unit}" if (tot_prod_val is not None and dose_v > 0) else "-"
+            if saved_prod_val is None or dose_v <= 0:
+                saved_prod_str = "-"
+            elif saved_prod_val > 0.0:
+                saved_prod_str = f"+{saved_prod_val:.2f} {unit}"
+            elif saved_prod_val < 0.0:
+                saved_prod_str = f"{saved_prod_val:.2f} {unit}"
+            else:
+                saved_prod_str = f"0.00 {unit}"
+            dose_full_str = f"{dose_v:.2f} {self.nb_dose_unit.currentText()}" if dose_v > 0 else "-"
+            target_str = self.nb_target.text().strip() or "Infestanti"
+            phi_val = self.nb_phi_days.value()
+        else:
+            dose_v = 0.0
+            prod_name = "-"
+            prod_qty_str = "-"
+            saved_prod_str = "-"
+            dose_full_str = "-"
+            target_str = "-"
+            phi_val = 0
+
+        hist_item["product_qty"] = prod_qty_str
+        hist_item["saved_product"] = saved_prod_str
+        hist_item["operator"] = operator_str
+
+        entry = {
+            "hist_id": hid,
+            "date": hist_item.get("date", "-"),
+            "work": hist_item.get("work", "-"),
+            "is_spray": is_spray,
+            "crop": crop,
+            "phenology": self.nb_phenology.text().strip() or "-",
+            "target": target_str,
+            "product": prod_name,
+            "dose_val": dose_v,
+            "dose_unit": self.nb_dose_unit.currentText() if is_spray else "-",
+            "dose": dose_full_str,
+            "total_product": prod_qty_str,
+            "phi_days": phi_val,
+            "weather": self.nb_weather.text().strip() or "-",
+            "operator": operator_str,
+            "machinery": f"{hist_item.get('tractor', '-')} + {hist_item.get('tool', '-')}",
+            "area_ha": net_ha,
+        }
+
+        nb_list = f_data.setdefault("notebook", [])
+        existing_idx = next((i for i, e in enumerate(nb_list) if e.get("hist_id") == hid), None)
+        if existing_idx is not None:
+            nb_list[existing_idx] = entry
+        else:
+            nb_list.append(entry)
+
+        self.save_data()
+        self.update_notebook_table(fname)
+        self.update_history_table(fname)
+        self._refresh_history_source_combo(fname, select_hist_id=hid)
+
+    def update_notebook_table(self, fname):
+        self.table_notebook.setRowCount(0)
+        if fname not in self.fields_db:
+            return
+        entries = self.fields_db[fname].get("notebook", [])
+        total_entries = len(entries)
+
+        for r, item in enumerate(reversed(entries)):
+            actual_idx = total_entries - 1 - r
+            self.table_notebook.insertRow(r)
+
+            self.table_notebook.setItem(r, 0, QTableWidgetItem(item.get("date", "-").split(" ")[0]))
+
+            is_sp = item.get("is_spray", True)
+            sub_col2 = item.get("target", "-") if is_sp else item.get("work", "-").split("(")[0].strip()
+            self.table_notebook.setItem(r, 1, QTableWidgetItem(f"{item.get('crop', '-')}\n({sub_col2})"))
+
+            if is_sp:
+                prod_txt = item.get("product", "-")
+            else:
+                pheno = item.get("phenology", "-")
+                prod_txt = f"-\n({pheno})" if pheno != "-" else "-"
+            self.table_notebook.setItem(r, 2, QTableWidgetItem(prod_txt))
+
+            phi_txt = f"{item.get('phi_days', 0)} gg" if is_sp else "-"
+            ti_phi = QTableWidgetItem(phi_txt)
+            ti_phi.setTextAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
+            ti_phi.setForeground(QBrush(QColor("#FACC15" if is_sp else "#6B7280")))
+            self.table_notebook.setItem(r, 3, ti_phi)
+
+            tot_str = item.get("total_product", "-") if is_sp else "-"
+            ti_prod = QTableWidgetItem(tot_str)
+            ti_prod.setTextAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
+            ti_prod.setForeground(QBrush(QColor(COLOR_PASS_MINT if tot_str != "-" else "#6B7280")))
+            self.table_notebook.setItem(r, 4, ti_prod)
+
+            btn_del = QPushButton("🗑️")
+            btn_del.setFixedWidth(30)
+            btn_del.setToolTip("Elimina questa registrazione dal Quaderno")
+            btn_del.setStyleSheet("background-color: #7F1D1D; border: 1px solid #DC2626; color: white; padding: 3px;")
+            btn_del.clicked.connect(lambda _, idx=actual_idx: self.delete_notebook_entry(idx))
+            self.table_notebook.setCellWidget(r, 5, btn_del)
+
+        self.table_notebook.resizeRowsToContents()
+
+    def _delete_selected_notebook_row(self):
+        fname = self.combo_fields.currentText()
+        if fname not in self.fields_db:
+            return
+        row = self.table_notebook.currentRow()
+        if row < 0:
+            return
+        entries = self.fields_db[fname].get("notebook", [])
+        actual_idx = len(entries) - 1 - row
+        self.delete_notebook_entry(actual_idx)
+
+    def delete_notebook_entry(self, actual_idx):
+        fname = self.combo_fields.currentText()
+        if fname not in self.fields_db:
+            return
+        entries = self.fields_db[fname].get("notebook", [])
+        if not (0 <= actual_idx < len(entries)):
+            return
+
+        target = entries[actual_idx]
+        desc = f"{target.get('crop', '-')} ({target.get('date', '-')})"
+        if QMessageBox.question(
+            self,
+            "Elimina Registrazione",
+            f"Eliminare '{desc}' dal Quaderno di Campagna?"
+        ) == QMessageBox.StandardButton.Yes:
+            current_hid = self.combo_hist_source.currentData()
+            removed = entries.pop(actual_idx)
+            for h in self.fields_db[fname].get("history", []):
+                if h.get("id") == removed.get("hist_id"):
+                    h["product_qty"] = "-"
+                    h["saved_product"] = "-"
+                    h["operator"] = "-"
+            self.save_data()
+            self.update_notebook_table(fname)
+            self.update_history_table(fname)
+            self._refresh_history_source_combo(fname, select_hist_id=current_hid)
+
     def _update_sidebar_logo_scale(self):
         if hasattr(self, "_raw_logo_pix") and not self._raw_logo_pix.isNull() and hasattr(self, "logo_box"):
             avail_w = max(180, self.logo_box.width() - 24)
@@ -1305,7 +1851,7 @@ class MainAppWindow(QMainWindow):
         if not hasattr(self, "_sized"):
             self._sized = True
             w = self.width()
-            self.main_splitter.setSizes([int(w * 0.23), int(w * 0.50), int(w * 0.27)])
+            self.main_splitter.setSizes([int(w * 0.22), int(w * 0.46), int(w * 0.32)])
         QTimer.singleShot(50, self._update_sidebar_logo_scale)
 
     def resizeEvent(self, event):
@@ -1367,12 +1913,7 @@ class MainAppWindow(QMainWindow):
 
     def _get_classic_baseline_fuel(self, f_data, tractor_name, tool_label, tool_w, cons_lh):
         for entry in reversed(f_data.get("history", [])):
-            is_classic = (
-                entry.get("mode_type") == "HEADLAND_WORK"
-                or "Classica" in entry.get("work", "")
-                or "Capezzagna" in entry.get("work", "")
-            )
-            if is_classic and entry.get("tractor") == tractor_name and entry.get("tool") == tool_label:
+            if self._is_classic_operation(entry) and entry.get("tractor") == tractor_name and entry.get("tool") == tool_label:
                 try:
                     return float(str(entry.get("fuel", "0")).replace("L", "").strip())
                 except ValueError:
@@ -1390,16 +1931,25 @@ class MainAppWindow(QMainWindow):
 
     def _recalculate_all_history_savings(self, f_data):
         hist = f_data.get("history", [])
-        for item in hist:
-            work_lbl = item.get("work", "")
-            mtype = item.get("mode_type", "")
+        nb_by_id = {e.get("hist_id"): e for e in f_data.get("notebook", []) if e.get("hist_id")}
+        net_ha = round(f_data["poly"].area / 10000.0, 2)
+        if f_data.get("obstacles"):
+            obs_union = unary_union([Point(o["x"], o["y"]).buffer(o["radius"]) for o in f_data["obstacles"]])
+            np_poly = f_data["poly"].difference(obs_union)
+            if not np_poly.is_empty:
+                net_ha = round(np_poly.area / 10000.0, 2)
 
+        for item in hist:
+            if not item.get("id"):
+                item["id"] = str(uuid.uuid4())[:8]
+
+            hid = item["id"]
             tool_lbl = item.get("tool", "")
-            tool_w = 6.0
-            for t_k, t_v in self.tools_db.items():
-                if f"{t_k} ({t_v['width']}m)" == tool_lbl or t_k in tool_lbl:
-                    tool_w = t_v["width"]
-                    break
+            t_info = self._get_tool_info_from_label(tool_lbl)
+            tool_w = t_info.get("width", 6.0)
+            is_spray = (self._infer_tool_category_from_label(tool_lbl) == "Irrorazione / Diserbo")
+            is_classic = self._is_classic_operation(item)
+            is_giro2 = self._is_giro2_operation(item)
 
             needs_kin = (
                 (float(item.get("climb_m", 0.0)) <= 0.0 and f_data.get("relief", 0.0) > 0.01)
@@ -1407,8 +1957,12 @@ class MainAppWindow(QMainWindow):
                 or float(item.get("distance_m", 0.0)) <= 0.0
             )
             if needs_kin:
-                if mtype == "HEADLAND_WORK" or "Classica" in work_lbl or "Capezzagna" in work_lbl:
+                if is_classic:
                     d_est, c_est, t_est, _ = RouteAdvisorEngine.compute_classic_kinematics(
+                        f_data["poly"], tool_w, obstacles=f_data.get("obstacles", []), relief_scale=f_data.get("relief", 0.0)
+                    )
+                elif is_giro2:
+                    d_est, c_est, t_est, _ = RouteAdvisorEngine.compute_giro2_base_kinematics(
                         f_data["poly"], tool_w, obstacles=f_data.get("obstacles", []), relief_scale=f_data.get("relief", 0.0)
                     )
                 else:
@@ -1422,22 +1976,54 @@ class MainAppWindow(QMainWindow):
                 if int(item.get("turns_count", 0)) <= 0:
                     item["turns_count"] = t_est
 
-            if mtype == "HEADLAND_WORK" or "Classica" in work_lbl or "Capezzagna" in work_lbl:
+            if is_classic:
                 item["saved"] = "0.0 L"
-                continue
+            else:
+                try:
+                    actual_fuel = float(str(item.get("fuel", "0.0")).replace("L", "").strip())
+                    trac = item.get("tractor", "")
+                    cons_lh = self.tractors_db.get(trac, {}).get("consumption_lh", 18.0)
+                    classic_ref = self._get_classic_baseline_fuel(f_data, trac, tool_lbl, tool_w, cons_lh)
+                    saved_l = round(max(0.0, classic_ref - actual_fuel), 1)
+                    item["saved"] = f"{saved_l:.1f} L"
+                except ValueError:
+                    item["saved"] = "0.0 L"
 
-            try:
-                actual_fuel = float(str(item.get("fuel", "0.0")).replace("L", "").strip())
-            except ValueError:
-                item["saved"] = "0.0 L"
-                continue
+            nb_entry = nb_by_id.get(hid)
+            if nb_entry:
+                op_val = str(nb_entry.get("operator", "")).strip()
+                item["operator"] = op_val if op_val else "-"
+            elif not item.get("operator"):
+                item["operator"] = "-"
 
-            trac = item.get("tractor", "")
-            cons_lh = self.tractors_db.get(trac, {}).get("consumption_lh", 18.0)
+            if not is_spray:
+                item["product_qty"] = "-"
+                item["saved_product"] = "-"
+            else:
+                if nb_entry:
+                    dose_v = float(nb_entry.get("dose_val", 0.0))
+                    unit = str(nb_entry.get("dose_unit", "L/ha")).split("/")[0]
+                    if dose_v > 0.0:
+                        tot_p, s_prod = self._compute_product_usage_and_savings(f_data, item, dose_v, net_ha)
+                        item["product_qty"] = f"{tot_p:.2f} {unit}" if tot_p is not None else "-"
+                        nb_entry["total_product"] = item["product_qty"]
+                        if s_prod is None:
+                            item["saved_product"] = "-"
+                        elif s_prod > 0.0:
+                            item["saved_product"] = f"+{s_prod:.2f} {unit}"
+                        elif s_prod < 0.0:
+                            item["saved_product"] = f"{s_prod:.2f} {unit}"
+                        else:
+                            item["saved_product"] = f"0.00 {unit}"
+                    else:
+                        item["product_qty"] = "-"
+                        item["saved_product"] = "-"
+                else:
+                    item["product_qty"] = "-"
+                    item["saved_product"] = "-"
 
-            classic_ref = self._get_classic_baseline_fuel(f_data, trac, tool_lbl, tool_w, cons_lh)
-            saved_l = round(max(0.0, classic_ref - actual_fuel), 1)
-            item["saved"] = f"{saved_l:.1f} L"
+            item.pop("mixture", None)
+            item.pop("saved_mixture", None)
 
     def _process_next_packet(self):
         if not self.pending_packets:
@@ -1456,6 +2042,7 @@ class MainAppWindow(QMainWindow):
             self.fields_db[fname] = {
                 "poly": Polygon(coords),
                 "history": [],
+                "notebook": [],
                 "obstacles": [],
                 "relief": 0.0,
             }
@@ -1468,6 +2055,8 @@ class MainAppWindow(QMainWindow):
             f_data = self.fields_db[fname]
             if len(coords) >= 3:
                 f_data["poly"] = Polygon(coords)
+
+            new_hist_id = None
 
             if ptype == "PERIMETER":
                 f_data["obstacles"] = []
@@ -1498,7 +2087,8 @@ class MainAppWindow(QMainWindow):
                     if idx_tl >= 0:
                         self.combo_tools.setCurrentIndex(idx_tl)
 
-                tool_w = self.tools_db[chosen_tool]["width"] if chosen_tool in self.tools_db else 6.0
+                tool_info = self.tools_db.get(chosen_tool, {})
+                tool_w = tool_info.get("width", 6.0)
                 cons_lh = self.tractors_db[chosen_trac]["consumption_lh"] if chosen_trac in self.tractors_db else 18.0
                 tool_label = f"{chosen_tool} ({tool_w}m)" if chosen_tool else "-"
 
@@ -1517,6 +2107,10 @@ class MainAppWindow(QMainWindow):
                     actual_dist_m, _, _, _ = RouteAdvisorEngine.compute_classic_kinematics(
                         f_data["poly"], tool_w, obstacles=f_data["obstacles"], relief_scale=f_data["relief"]
                     )
+                elif ptype == "FIRST_WORK_SURVEY":
+                    actual_dist_m, _, _, _ = RouteAdvisorEngine.compute_giro2_base_kinematics(
+                        f_data["poly"], tool_w, obstacles=f_data["obstacles"], relief_scale=f_data["relief"]
+                    )
                 else:
                     _, _, actual_dist_m, _, _, _ = RouteAdvisorEngine.compute_advised_passes(
                         f_data["poly"], tool_w, obstacles=f_data["obstacles"], relief_scale=f_data["relief"]
@@ -1529,6 +2123,10 @@ class MainAppWindow(QMainWindow):
                 if climb_recorded <= 0.0 and turns_recorded <= 0:
                     if ptype == "HEADLAND_WORK":
                         _, climb_recorded, turns_recorded, turn_deg_recorded = RouteAdvisorEngine.compute_classic_kinematics(
+                            f_data["poly"], tool_w, obstacles=f_data["obstacles"], relief_scale=f_data["relief"]
+                        )
+                    elif ptype == "FIRST_WORK_SURVEY":
+                        _, climb_recorded, turns_recorded, turn_deg_recorded = RouteAdvisorEngine.compute_giro2_base_kinematics(
                             f_data["poly"], tool_w, obstacles=f_data["obstacles"], relief_scale=f_data["relief"]
                         )
                     else:
@@ -1552,48 +2150,50 @@ class MainAppWindow(QMainWindow):
                     mode_type=ptype,
                 )
 
+                new_hist_id = str(uuid.uuid4())[:8]
                 f_data["history"].append({
+                    "id": new_hist_id,
                     "date": pkt.get("timestamp", "-"),
                     "work": f"{work_name} ({tag})",
                     "mode_type": ptype,
                     "tractor": chosen_trac or "-",
                     "tool": tool_label,
+                    "operator": "-",
                     "distance_m": actual_dist_m,
                     "turns_count": turns_recorded,
                     "climb_m": climb_recorded,
                     "fuel": f"{fuel:.1f} L",
+                    "product_qty": "-",
                     "saved": "0.0 L",
+                    "saved_product": "-",
                 })
 
                 self._recalculate_all_history_savings(f_data)
 
-                if ptype == "FIRST_WORK_SURVEY":
-                    self.lbl_conn_status.setText(
-                        f"✅ Giro 2 scaricato: rilevati {len(f_data['obstacles'])} ostacoli + 3D -> Passate Consigliate aggiornate su Ottimizzazione 3D!"
-                    )
-                    self.lbl_conn_status.setStyleSheet(f"color: {COLOR_PASS_CYAN}; font-weight: bold;")
-                elif ptype == "HEADLAND_WORK":
-                    self.lbl_conn_status.setText(f"🔄 Registrata lavorazione classica (capezzagna) su '{fname}'.")
-                    self.lbl_conn_status.setStyleSheet("color: #C084FC; font-weight: bold;")
-                else:
-                    self.lbl_conn_status.setText(f"🏆 Giro 3 scaricato: lavorazione ottimizzata 3D completata su '{fname}'.")
-                    self.lbl_conn_status.setStyleSheet(f"color: {COLOR_PASS_MINT}; font-weight: bold;")
+                self.lbl_conn_status.setText(
+                    f"📒 Intervento '{work_name}' importato nello Storico e pronto nel Quaderno di Campagna a destra!"
+                )
+                self.lbl_conn_status.setStyleSheet(f"color: {COLOR_PASS_GOLD}; font-weight: bold;")
 
             self.combo_fields.setCurrentText(fname)
             self.save_data()
-            self.recalculate_advised_routes()
+            self.recalculate_advised_routes(select_hist_id=new_hist_id)
             if self.history_expanded:
                 self.toggle_expand_history()
             self.tabs.setCurrentIndex(1)
+            if new_hist_id:
+                self.nb_crop.setFocus()
 
         self._process_next_packet()
 
-    def recalculate_advised_routes(self):
+    def recalculate_advised_routes(self, _idx=None, select_hist_id=None):
         fname = self.combo_fields.currentText()
         if not fname or fname not in self.fields_db:
             self.canvas_global.update_view(self.fields_db, None, [], [], 6.0, 0.0)
             self.canvas_single.update_view(self.fields_db, None, [], [], 6.0, 0.0)
             self.table_history.setRowCount(0)
+            self.table_notebook.setRowCount(0)
+            self.combo_hist_source.clear()
             self.lbl_notebook_field.setText("Campo attivo: -")
             return
 
@@ -1602,7 +2202,9 @@ class MainAppWindow(QMainWindow):
         relief = f_data.get("relief", 0.0)
 
         tool_key = self.combo_tools.currentData()
-        width = self.tools_db[tool_key]["width"] if tool_key in self.tools_db else 6.0
+        t_info = self.tools_db.get(tool_key, {})
+        width = t_info.get("width", 6.0)
+        tool_cat = t_info.get("category", "Lavorazione Terreno")
 
         advised_paths, trajectory, total_m, total_climb, turns_cnt, turn_deg = RouteAdvisorEngine.compute_advised_passes(
             f_data["poly"], width, obstacles=obstacles, relief_scale=relief
@@ -1623,26 +2225,28 @@ class MainAppWindow(QMainWindow):
             self.lbl_route_info.setText("📐 Ottimizzazione Base (Senza Ostacoli): passate alterne (1,3,5... / ...6,4,2)")
             self.lbl_route_info.setStyleSheet(f"color: {COLOR_PASS_MINT}; font-weight: bold;")
 
-        self.lbl_metrics.setText(
-            f"Tracciato: {total_m:.0f} m  |  Svolte: {turns_cnt}  |  Dislivello: +{total_climb:.0f} m  |  Stima: {fuel:.1f} L"
-        )
-        self.lbl_notebook_field.setText(f"Campo attivo: {fname} ({f_data['poly'].area / 10000.0:.2f} ha)")
+        base_metrics = f"Tracciato: {total_m:.0f} m  |  Svolte: {turns_cnt}  |  Dislivello: +{total_climb:.0f} m  |  Gasolio: {fuel:.1f} L"
+        self.lbl_metrics.setText(base_metrics)
 
-        self.canvas_global.update_view(self.fields_db, fname, advised_paths, trajectory, width, 0.0)
-        self.canvas_single.update_view(self.fields_db, fname, advised_paths, trajectory, width, relief)
+        net_ha_lbl = self._get_current_net_area_ha(fname)
+        self.lbl_notebook_field.setText(
+            f"Campo attivo: {fname} • Sup. netta: {net_ha_lbl:.2f} ha (lorda {f_data['poly'].area / 10000.0:.2f} ha)"
+        )
+
+        self.canvas_global.update_view(self.fields_db, fname, advised_paths, trajectory, width, 0.0, tool_cat)
+        self.canvas_single.update_view(self.fields_db, fname, advised_paths, trajectory, width, relief, tool_cat)
         self.update_history_table(fname)
+        self.update_notebook_table(fname)
+        self._refresh_history_source_combo(fname, select_hist_id=select_hist_id)
 
     def update_camera(self):
         self.canvas_single.set_camera_angles(self.slider_tilt.value(), self.slider_yaw.value())
 
-    # --------------------------------------------------------------------------
-    # STORICO ALLARGABILE CON INDICATORE SVOLTE E COLONNA RISPARMIO COMPATTA
-    # --------------------------------------------------------------------------
     def setup_history_tab(self):
         layout = QVBoxLayout(self.tab_history)
         layout.setContentsMargins(6, 6, 6, 6)
 
-        grp_hist = QGroupBox("📋 Registro Storico Lavorazioni")
+        grp_hist = QGroupBox("📋 Registro Storico Lavorazioni (Clicca una riga per inviarla al Quaderno)")
         gh = QVBoxLayout(grp_hist)
         gh.setSpacing(8)
 
@@ -1665,7 +2269,7 @@ class MainAppWindow(QMainWindow):
         gh.addLayout(h_top)
 
         self.lbl_hist_stats = QLabel(
-            "Interventi: 0 | Distanza: 0 m | Svolte: 0 | Dislivello: +0 m | Carburante: 0.0 L | Risparmio: 0.0 L"
+            "Interventi: 0 | Distanza: 0 m | Svolte: 0 | Dislivello: +0 m | Gasolio: 0.0 L | Risparmio Gasolio: 0.0 L"
         )
         self.lbl_hist_stats.setStyleSheet(
             f"color: {COLOR_PASS_MINT}; font-weight: bold; background-color: {COLOR_INPUT_DARK}; "
@@ -1674,59 +2278,114 @@ class MainAppWindow(QMainWindow):
         self.lbl_hist_stats.setWordWrap(True)
         gh.addWidget(self.lbl_hist_stats)
 
-        self.table_history = QTableWidget(0, 9)
-        self.table_history.setHorizontalHeaderLabels(
-            ["Data", "Lavorazione", "Trattore", "Attrezzo", "Percorso", "Svolte", "Dislivello", "Litri", "Risparmio"]
-        )
+        self.table_history = QTableWidget(0, 13)
+        self.table_history.setHorizontalHeaderLabels([
+            "Data",
+            "Lavorazione",
+            "Trattore",
+            "Attrezzo",
+            "Operatore",
+            "Percorso",
+            "Svolte",
+            "Dislivello",
+            "Litri Gasolio",
+            "Quantità Prodotto",
+            "Risparmio Gasolio",
+            "Risparmio Prodotto",
+            "Azioni",
+        ])
         hh = self.table_history.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hh.setStretchLastSection(False)
-        hh.setMinimumSectionSize(62)
+        hh.setMinimumSectionSize(55)
 
-        self.table_history.setColumnWidth(0, 115)
-        self.table_history.setColumnWidth(1, 230)
-        self.table_history.setColumnWidth(2, 135)
-        self.table_history.setColumnWidth(3, 145)
-        self.table_history.setColumnWidth(4, 80)
-        self.table_history.setColumnWidth(5, 64)
-        self.table_history.setColumnWidth(6, 80)
-        self.table_history.setColumnWidth(7, 68)
-        self.table_history.setColumnWidth(8, 76)
+        self.table_history.setColumnWidth(0, 112)   # Data
+        self.table_history.setColumnWidth(1, 205)   # Lavorazione
+        self.table_history.setColumnWidth(2, 125)   # Trattore
+        self.table_history.setColumnWidth(3, 140)   # Attrezzo
+        self.table_history.setColumnWidth(4, 145)   # Operatore
+        self.table_history.setColumnWidth(5, 78)    # Percorso
+        self.table_history.setColumnWidth(6, 60)    # Svolte
+        self.table_history.setColumnWidth(7, 78)    # Dislivello
+        self.table_history.setColumnWidth(8, 98)    # Litri Gasolio
+        self.table_history.setColumnWidth(9, 132)   # Quantità Prodotto
+        self.table_history.setColumnWidth(10, 132)  # Risparmio Gasolio
+        self.table_history.setColumnWidth(11, 150)  # Risparmio Prodotto
+        self.table_history.setColumnWidth(12, 56)   # Azioni
 
         self.table_history.setWordWrap(True)
         self.table_history.verticalHeader().setVisible(False)
         self.table_history.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.table_history.setAlternatingRowColors(True)
+        self.table_history.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table_history.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table_history.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.table_history.cellClicked.connect(self.on_history_row_clicked)
         gh.addWidget(self.table_history)
 
+        sc_del_hist = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.table_history)
+        sc_del_hist.activated.connect(self._delete_selected_history_row)
+
         layout.addWidget(grp_hist)
+
+    def _delete_selected_history_row(self):
+        fname = self.combo_fields.currentText()
+        if fname not in self.fields_db:
+            return
+        row = self.table_history.currentRow()
+        if row < 0:
+            return
+        hist = self.fields_db[fname].get("history", [])
+        actual_idx = len(hist) - 1 - row
+        self.delete_history_entry(actual_idx)
+
+    def delete_history_entry(self, actual_idx):
+        fname = self.combo_fields.currentText()
+        if fname not in self.fields_db:
+            return
+        hist = self.fields_db[fname].get("history", [])
+        if not (0 <= actual_idx < len(hist)):
+            return
+
+        target = hist[actual_idx]
+        desc = f"{target.get('work', '-')} ({target.get('date', '-')})"
+        if QMessageBox.question(
+            self,
+            "Elimina Intervento",
+            f"Eliminare '{desc}' dallo Storico?"
+        ) == QMessageBox.StandardButton.Yes:
+            hist.pop(actual_idx)
+            self.save_data()
+            self.update_history_table(fname)
+            self._refresh_history_source_combo(fname)
 
     def update_history_table(self, fname):
         f_data = self.fields_db[fname]
         self._recalculate_all_history_savings(f_data)
         hist = f_data["history"]
+        total_hist = len(hist)
 
         self.table_history.setRowCount(0)
-        tot_l = 0.0
-        tot_saved = 0.0
+        tot_fuel = 0.0
+        tot_saved_fuel = 0.0
         tot_dist = 0.0
         tot_climb = 0.0
         tot_turns = 0
 
         for r, item in enumerate(reversed(hist)):
+            actual_idx = total_hist - 1 - r
             self.table_history.insertRow(r)
-            ftxt = item.get("fuel", "0.0 L")
-            try:
-                tot_l += float(ftxt.replace("L", "").strip())
-            except ValueError:
-                pass
 
-            try:
-                saved_val = float(str(item.get("saved", "0.0")).replace("L", "").replace("+", "").strip())
-            except ValueError:
-                saved_val = 0.0
+            ftxt = item.get("fuel", "0.0 L")
+            tot_fuel += self._parse_first_float(ftxt)
+
+            saved_fuel_val = self._parse_first_float(item.get("saved", "0.0 L"))
+            tot_saved_fuel += saved_fuel_val
+
+            prod_qty_txt = item.get("product_qty", "-")
+            saved_prod_txt = item.get("saved_product", "-")
+            saved_prod_val = self._parse_first_float(saved_prod_txt)
+            op_txt = item.get("operator", "-") or "-"
 
             dist_val = float(item.get("distance_m", 0.0))
             climb_val = float(item.get("climb_m", 0.0))
@@ -1734,10 +2393,9 @@ class MainAppWindow(QMainWindow):
 
             tot_dist += dist_val
             tot_climb += climb_val
-            tot_saved += saved_val
             tot_turns += turns_val
 
-            saved_txt = f"+{saved_val:.1f} L" if saved_val > 0.0 else "0.0 L"
+            saved_fuel_txt = f"+{saved_fuel_val:.1f} L" if saved_fuel_val > 0.0 else "0.0 L"
             dist_txt = f"{dist_val:.0f} m" if dist_val > 0.0 else "-"
             turns_txt = f"{turns_val}" if turns_val > 0 else "0"
             climb_txt = f"+{climb_val:.0f} m" if climb_val > 0.0 else "0 m"
@@ -1747,35 +2405,68 @@ class MainAppWindow(QMainWindow):
             self.table_history.setItem(r, 2, QTableWidgetItem(item.get("tractor", "-")))
             self.table_history.setItem(r, 3, QTableWidgetItem(item.get("tool", "-")))
 
+            opi = QTableWidgetItem(op_txt)
+            opi.setForeground(QBrush(QColor("#FDE047" if op_txt != "-" else "#6B7280")))
+            self.table_history.setItem(r, 4, opi)
+
             di = QTableWidgetItem(dist_txt)
             di.setForeground(QBrush(QColor("#E5E7EB")))
-            self.table_history.setItem(r, 4, di)
+            self.table_history.setItem(r, 5, di)
 
             ti = QTableWidgetItem(turns_txt)
             ti.setTextAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
             ti.setForeground(QBrush(QColor("#38BDF8" if turns_val > 0 else "#9CA3AF")))
-            self.table_history.setItem(r, 5, ti)
+            self.table_history.setItem(r, 6, ti)
 
             ci = QTableWidgetItem(climb_txt)
             ci.setForeground(QBrush(QColor("#FACC15" if climb_val > 0.0 else "#9CA3AF")))
-            self.table_history.setItem(r, 6, ci)
+            self.table_history.setItem(r, 7, ci)
 
             fi = QTableWidgetItem(ftxt)
+            fi.setTextAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
             fi.setForeground(QBrush(QColor(COLOR_PASS_CYAN)))
-            self.table_history.setItem(r, 7, fi)
+            self.table_history.setItem(r, 8, fi)
 
-            si = QTableWidgetItem(saved_txt)
-            si.setForeground(QBrush(QColor(COLOR_LEAF_GREEN if saved_val > 0.0 else "#9CA3AF")))
-            f_bold = si.font()
-            f_bold.setBold(saved_val > 0.0)
-            si.setFont(f_bold)
-            self.table_history.setItem(r, 8, si)
+            pi = QTableWidgetItem(prod_qty_txt)
+            pi.setTextAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
+            pi.setForeground(QBrush(QColor(COLOR_PASS_MINT if prod_qty_txt != "-" else "#6B7280")))
+            self.table_history.setItem(r, 9, pi)
+
+            sfi = QTableWidgetItem(saved_fuel_txt)
+            sfi.setTextAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
+            sfi.setForeground(QBrush(QColor(COLOR_LEAF_GREEN if saved_fuel_val > 0.0 else "#9CA3AF")))
+            f_bold = sfi.font()
+            f_bold.setBold(saved_fuel_val > 0.0)
+            sfi.setFont(f_bold)
+            self.table_history.setItem(r, 10, sfi)
+
+            spi = QTableWidgetItem(saved_prod_txt)
+            spi.setTextAlignment(Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
+            if saved_prod_txt == "-":
+                spi.setForeground(QBrush(QColor("#6B7280")))
+            elif saved_prod_val > 0.0:
+                spi.setForeground(QBrush(QColor(COLOR_LEAF_GREEN)))
+                fb_p = spi.font()
+                fb_p.setBold(True)
+                spi.setFont(fb_p)
+            elif saved_prod_val < 0.0:
+                spi.setForeground(QBrush(QColor("#F87171")))
+            else:
+                spi.setForeground(QBrush(QColor("#9CA3AF")))
+            self.table_history.setItem(r, 11, spi)
+
+            btn_del_h = QPushButton("🗑️")
+            btn_del_h.setFixedWidth(34)
+            btn_del_h.setToolTip("Elimina questa riga dallo Storico")
+            btn_del_h.setStyleSheet("background-color: #7F1D1D; border: 1px solid #DC2626; color: white; padding: 3px;")
+            btn_del_h.clicked.connect(lambda _, idx=actual_idx: self.delete_history_entry(idx))
+            self.table_history.setCellWidget(r, 12, btn_del_h)
 
         self.table_history.resizeRowsToContents()
         self.lbl_hist_title.setText(f"Campo: {fname}")
         self.lbl_hist_stats.setText(
             f"Interventi: {len(hist)}  |  Distanza: {tot_dist:.0f} m  |  Svolte: {tot_turns}  |  "
-            f"Dislivello: +{tot_climb:.0f} m  |  Carburante: {tot_l:.1f} L  |  Risparmio: +{tot_saved:.1f} L"
+            f"Dislivello: +{tot_climb:.0f} m  |  Gasolio: {tot_fuel:.1f} L (+{tot_saved_fuel:.1f} L risp.)"
         )
 
     def clear_history(self):
@@ -1785,6 +2476,7 @@ class MainAppWindow(QMainWindow):
                 self.fields_db[fname]["history"] = []
                 self.save_data()
                 self.update_history_table(fname)
+                self._refresh_history_source_combo(fname)
 
     def rename_field(self):
         old = self.combo_fields.currentText()
@@ -1845,9 +2537,11 @@ class MainAppWindow(QMainWindow):
         bl = QVBoxLayout(bottom_box)
         bl.setSpacing(8)
 
-        a_form = QHBoxLayout()
+        a_form_row1 = QHBoxLayout()
         self.d_tool_name = QLineEdit()
-        self.d_tool_name.setPlaceholderText("Nome Attrezzo...")
+        self.d_tool_name.setPlaceholderText("Nome Attrezzo (es. Barra Diserbo 12m, Aratro...)...")
+        self.d_tool_cat = QComboBox()
+        self.d_tool_cat.addItems(TOOL_CATEGORIES)
         self.d_tool_w = QDoubleSpinBox()
         self.d_tool_w.setRange(0.5, 50.0)
         self.d_tool_w.setValue(6.0)
@@ -1855,17 +2549,20 @@ class MainAppWindow(QMainWindow):
         btn_a = QPushButton("➕ Aggiungi Attrezzo")
         btn_a.setStyleSheet(f"background-color: {COLOR_EMERALD_NEON}; color: #04120A; font-weight: bold;")
         btn_a.clicked.connect(self.add_tool)
-        a_form.addWidget(self.d_tool_name, 1)
-        a_form.addWidget(self.d_tool_w)
-        a_form.addWidget(btn_a)
-        bl.addLayout(a_form)
 
-        self.table_tools = QTableWidget(0, 3)
-        self.table_tools.setHorizontalHeaderLabels(["Attrezzo", "Larghezza", "Azioni"])
+        a_form_row1.addWidget(self.d_tool_name, 2)
+        a_form_row1.addWidget(self.d_tool_cat, 1)
+        a_form_row1.addWidget(self.d_tool_w)
+        a_form_row1.addWidget(btn_a)
+        bl.addLayout(a_form_row1)
+
+        self.table_tools = QTableWidget(0, 4)
+        self.table_tools.setHorizontalHeaderLabels(["Attrezzo", "Categoria", "Larghezza", "Azioni"])
         ah = self.table_tools.horizontalHeader()
         ah.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         ah.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         ah.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        ah.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.table_tools.verticalHeader().setVisible(False)
         self.table_tools.setAlternatingRowColors(True)
         bl.addWidget(self.table_tools)
@@ -1917,10 +2614,15 @@ class MainAppWindow(QMainWindow):
     def add_tool(self):
         n = self.d_tool_name.text().strip()
         if n:
-            self.tools_db[n] = {"width": self.d_tool_w.value()}
+            cat = self.d_tool_cat.currentText()
+            self.tools_db[n] = {
+                "width": self.d_tool_w.value(),
+                "category": cat,
+            }
             self.d_tool_name.clear()
             self.update_tools_combo()
             self.refresh_tools_table()
+            self.recalculate_advised_routes()
             self.save_data()
 
     def update_tools_combo(self):
@@ -1934,19 +2636,23 @@ class MainAppWindow(QMainWindow):
         self.table_tools.setRowCount(0)
         for r, (k, v) in enumerate(self.tools_db.items()):
             self.table_tools.insertRow(r)
+            cat = v.get("category", "Lavorazione Terreno")
             self.table_tools.setItem(r, 0, QTableWidgetItem(k))
-            self.table_tools.setItem(r, 1, QTableWidgetItem(f"{v['width']} m"))
+            self.table_tools.setItem(r, 1, QTableWidgetItem(cat))
+            self.table_tools.setItem(r, 2, QTableWidgetItem(f"{v['width']} m"))
+
             b = QPushButton("🗑️")
             b.setFixedWidth(36)
             b.setStyleSheet("background-color: #7F1D1D; border: 1px solid #DC2626; color: white;")
             b.clicked.connect(lambda _, name=k: self.del_tool(name))
-            self.table_tools.setCellWidget(r, 2, b)
+            self.table_tools.setCellWidget(r, 3, b)
 
     def del_tool(self, name):
         if QMessageBox.question(self, "Conferma", f"Eliminare '{name}'?") == QMessageBox.StandardButton.Yes:
             del self.tools_db[name]
             self.update_tools_combo()
             self.refresh_tools_table()
+            self.recalculate_advised_routes()
             self.save_data()
 
     def save_data(self):
@@ -1955,6 +2661,7 @@ class MainAppWindow(QMainWindow):
             f_out[k] = {
                 "coords_utm": list(v["poly"].exterior.coords),
                 "history": v["history"],
+                "notebook": v.get("notebook", []),
                 "obstacles": v.get("obstacles", []),
                 "relief": v.get("relief", 0.0),
             }
@@ -1963,9 +2670,18 @@ class MainAppWindow(QMainWindow):
 
     def load_data(self):
         def_tools = {
-            "Barra Diserbo Gaspardo": {"width": 6.0},
-            "Seminatrice Maschio": {"width": 4.5},
-            "Aratro 3 Vomeri": {"width": 3.0},
+            "Barra Diserbo Gaspardo": {
+                "width": 6.0,
+                "category": "Irrorazione / Diserbo",
+            },
+            "Seminatrice Maschio": {
+                "width": 4.5,
+                "category": "Semina",
+            },
+            "Aratro 3 Vomeri": {
+                "width": 3.0,
+                "category": "Lavorazione Terreno",
+            },
         }
         def_trac = {
             "John Deere 6155R": {"consumption_lh": 18.0},
@@ -1979,13 +2695,41 @@ class MainAppWindow(QMainWindow):
                 raw = json.load(f)
             fdb = {}
             for k, v in raw.get("fields", {}).items():
+                hist = v.get("history", [])
+                nb_entries = v.get("notebook", [])
+                nb_op_by_id = {e.get("hist_id"): e.get("operator", "-") for e in nb_entries if e.get("hist_id")}
+                for h in hist:
+                    if not h.get("id"):
+                        h["id"] = str(uuid.uuid4())[:8]
+                    if not h.get("operator"):
+                        h["operator"] = nb_op_by_id.get(h["id"], "-")
+                    h.pop("mixture", None)
+                    h.pop("saved_mixture", None)
+                for e in nb_entries:
+                    e.pop("mixture_val", None)
+                    e.pop("mixture_l", None)
                 fdb[k] = {
                     "poly": Polygon(v["coords_utm"]),
-                    "history": v.get("history", []),
+                    "history": hist,
+                    "notebook": nb_entries,
                     "obstacles": v.get("obstacles", []),
                     "relief": v.get("relief", 0.0),
                 }
-            return fdb, raw.get("tools", def_tools), raw.get("tractors", def_trac)
+            tools_loaded = raw.get("tools", def_tools)
+            for tk, tv in tools_loaded.items():
+                tv.pop("tank_l", None)
+                tv.pop("sections", None)
+                tv.pop("volume_l_ha", None)
+                if "category" not in tv:
+                    if "meccanic" in tk.lower():
+                        tv["category"] = "Diserbo Meccanico"
+                    elif "diserb" in tk.lower() or "barra" in tk.lower() or "irror" in tk.lower():
+                        tv["category"] = "Irrorazione / Diserbo"
+                    elif "semin" in tk.lower():
+                        tv["category"] = "Semina"
+                    else:
+                        tv["category"] = "Lavorazione Terreno"
+            return fdb, tools_loaded, raw.get("tractors", def_trac)
         except Exception:
             return {}, def_tools, def_trac
 
@@ -2001,7 +2745,7 @@ if __name__ == "__main__":
         QMainWindow, QWidget {{ background-color: {COLOR_BG_DARK}; color: #E5E7EB; font-family: Segoe UI, sans-serif; font-size: 13px; }}
         QGroupBox {{ background-color: {COLOR_PANEL_DARK}; border: 1px solid #264032; border-radius: 10px; margin-top: 10px; padding-top: 10px; font-weight: bold; color: {COLOR_PASS_MINT}; }}
         QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 5px; }}
-        QLineEdit, QComboBox, QDoubleSpinBox {{ background-color: {COLOR_INPUT_DARK}; border: 1px solid #264032; border-radius: 6px; padding: 5px 8px; color: white; }}
+        QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox {{ background-color: {COLOR_INPUT_DARK}; border: 1px solid #264032; border-radius: 6px; padding: 5px 8px; color: white; }}
         QPushButton {{ background-color: {COLOR_FOREST_DARK}; border: 1px solid {COLOR_EMERALD_NEON}; border-radius: 7px; padding: 6px 10px; color: white; font-weight: 600; }}
         QPushButton:hover {{ border-color: {COLOR_PASS_CYAN}; }}
         QSlider::groove:horizontal {{ height: 6px; background: {COLOR_INPUT_DARK}; border-radius: 3px; border: 1px solid #264032; }}
