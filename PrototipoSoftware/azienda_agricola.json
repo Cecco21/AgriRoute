@@ -34,7 +34,11 @@
           "turns_count": 69,
           "climb_m": 490.1,
           "fuel": "32.4 L",
-          "saved": "3.2 L"
+          "saved": "3.2 L",
+          "id": "e929ade9",
+          "operator": "-",
+          "product_qty": "-",
+          "saved_product": "-"
         },
         {
           "date": "2026-11-25 16:46",
@@ -46,7 +50,11 @@
           "turns_count": 63,
           "climb_m": 490.0,
           "fuel": "27.5 L",
-          "saved": "8.1 L"
+          "saved": "8.1 L",
+          "id": "a7d77c3f",
+          "operator": "-",
+          "product_qty": "-",
+          "saved_product": "-"
         },
         {
           "date": "2026-11-25 16:47",
@@ -58,7 +66,32 @@
           "turns_count": 58,
           "climb_m": 542.9,
           "fuel": "35.6 L",
-          "saved": "0.0 L"
+          "saved": "0.0 L",
+          "id": "a6b575c4",
+          "operator": "-",
+          "product_qty": "9.30 L",
+          "saved_product": "0.00 L"
+        }
+      ],
+      "notebook": [
+        {
+          "hist_id": "a6b575c4",
+          "date": "2026-11-25 16:47",
+          "work": "Lavorazione Classica Capezzagna (Classica (Capezzagna))",
+          "is_spray": true,
+          "crop": "Mais",
+          "phenology": "4-6 Foglie",
+          "target": "Infestanti",
+          "product": "Propofol",
+          "dose_val": 1.5,
+          "dose_unit": "L/ha",
+          "dose": "1.50 L/ha",
+          "total_product": "9.30 L",
+          "phi_days": 30,
+          "weather": "Sereno, Vento < 2 m/s, 18\u00b0C",
+          "operator": "-",
+          "machinery": "John Deere 6155R + Barra Diserbo Gaspardo (6.0m)",
+          "area_ha": 5.91
         }
       ],
       "obstacles": [
@@ -117,7 +150,11 @@
           "turns_count": 65,
           "climb_m": 292.2,
           "fuel": "23.0 L",
-          "saved": "0.6 L"
+          "saved": "0.6 L",
+          "id": "7278171b",
+          "operator": "-",
+          "product_qty": "-",
+          "saved_product": "-"
         },
         {
           "date": "2026-11-25 17:13",
@@ -129,7 +166,11 @@
           "turns_count": 44,
           "climb_m": 284.7,
           "fuel": "18.6 L",
-          "saved": "5.0 L"
+          "saved": "5.0 L",
+          "id": "26dc9491",
+          "operator": "-",
+          "product_qty": "-",
+          "saved_product": "-"
         },
         {
           "date": "2026-11-25 17:14",
@@ -141,9 +182,14 @@
           "turns_count": 48,
           "climb_m": 305.5,
           "fuel": "23.6 L",
-          "saved": "0.0 L"
+          "saved": "0.0 L",
+          "id": "c432838c",
+          "operator": "-",
+          "product_qty": "-",
+          "saved_product": "-"
         }
       ],
+      "notebook": [],
       "obstacles": [
         {
           "x": 515264.60526975174,
@@ -159,17 +205,280 @@
         }
       ],
       "relief": 1.45
+    },
+    "Campo Casuale #8": {
+      "coords_utm": [
+        [
+          516802.1772145204,
+          5034921.073733946
+        ],
+        [
+          516742.3601664391,
+          5034970.382336672
+        ],
+        [
+          516614.3635056497,
+          5034958.449239835
+        ],
+        [
+          516685.31437568093,
+          5034811.385900679
+        ],
+        [
+          516703.91889205726,
+          5034786.188099965
+        ],
+        [
+          516808.1750114096,
+          5034874.034758461
+        ],
+        [
+          516802.1772145204,
+          5034921.073733946
+        ]
+      ],
+      "history": [
+        {
+          "date": "2026-11-30 14:24",
+          "work": "Giro 2 - Lavorazione Base + Rilievo (Giro 2: Ottimizzata Base + Rilievo)",
+          "mode_type": "FIRST_WORK_SURVEY",
+          "tractor": "New Holland T7",
+          "tool": "Aratro 3 Vomeri (3.0m)",
+          "distance_m": 6818.0,
+          "turns_count": 92,
+          "climb_m": 231.0,
+          "fuel": "24.3 L",
+          "saved": "1.5 L",
+          "id": "67e7ad64",
+          "operator": "-"
+        },
+        {
+          "date": "2026-11-30 14:24",
+          "work": "Giro 3 - Lavorazione Ottimizzata 3D (Giro 3: Ottimizzata 3D + Ostacoli)",
+          "mode_type": "OPTIMIZED_WORK_3D",
+          "tractor": "New Holland T7",
+          "tool": "Aratro 3 Vomeri (3.0m)",
+          "distance_m": 6813.5,
+          "turns_count": 92,
+          "climb_m": 229.8,
+          "fuel": "20.1 L",
+          "saved": "5.7 L",
+          "id": "c5bdcbb2",
+          "operator": "-"
+        },
+        {
+          "date": "2026-11-30 14:25",
+          "work": "Lavorazione Classica Capezzagna (Classica (Capezzagna))",
+          "mode_type": "HEADLAND_WORK",
+          "tractor": "New Holland T7",
+          "tool": "Aratro 3 Vomeri (3.0m)",
+          "distance_m": 6994.8,
+          "turns_count": 68,
+          "climb_m": 284.2,
+          "fuel": "25.8 L",
+          "saved": "0.0 L",
+          "id": "c577df77",
+          "operator": "-"
+        }
+      ],
+      "notebook": [],
+      "obstacles": [
+        {
+          "x": 516695.79355505365,
+          "y": 5034848.28940902,
+          "radius": 5.0,
+          "type": "Albero"
+        },
+        {
+          "x": 516700.47543783137,
+          "y": 5034832.678793148,
+          "radius": 3.5,
+          "type": "Traliccio"
+        }
+      ],
+      "relief": 1.33
+    },
+    "Campo Casuale #6": {
+      "coords_utm": [
+        [
+          516191.36961815786,
+          5034681.244078607
+        ],
+        [
+          516200.0962090301,
+          5034562.547852328
+        ],
+        [
+          516224.0334123802,
+          5034556.9634264875
+        ],
+        [
+          516228.7590715669,
+          5034502.66140862
+        ],
+        [
+          516261.9021348428,
+          5034530.363094034
+        ],
+        [
+          516343.2673654388,
+          5034549.098194219
+        ],
+        [
+          516191.36961815786,
+          5034681.244078607
+        ]
+      ],
+      "history": [
+        {
+          "id": "d03047fe",
+          "date": "2026-12-07 11:23",
+          "work": "Giro 2 - Lavorazione Base + Rilievo (Giro 2: Ottimizzata Base + Rilievo)",
+          "mode_type": "FIRST_WORK_SURVEY",
+          "tractor": "John Deere 6155R",
+          "tool": "Barra Diserbo Gaspardo (6.0m)",
+          "operator": "-",
+          "distance_m": 1739.6,
+          "turns_count": 31,
+          "climb_m": 76.9,
+          "fuel": "6.9 L",
+          "product_qty": "-",
+          "saved": "2.1 L",
+          "saved_product": "-"
+        },
+        {
+          "id": "e3184641",
+          "date": "2026-12-07 11:23",
+          "work": "Giro 3 - Lavorazione Ottimizzata 3D (Giro 3: Ottimizzata 3D + Ostacoli)",
+          "mode_type": "OPTIMIZED_WORK_3D",
+          "tractor": "John Deere 6155R",
+          "tool": "Barra Diserbo Gaspardo (6.0m)",
+          "operator": "-",
+          "distance_m": 1729.3,
+          "turns_count": 34,
+          "climb_m": 75.2,
+          "fuel": "6.2 L",
+          "product_qty": "-",
+          "saved": "2.8 L",
+          "saved_product": "-"
+        }
+      ],
+      "notebook": [],
+      "obstacles": [
+        {
+          "x": 516217.38410007965,
+          "y": 5034612.922242855,
+          "radius": 5.0,
+          "type": "Albero"
+        },
+        {
+          "x": 516304.7901004773,
+          "y": 5034556.869872632,
+          "radius": 3.5,
+          "type": "Traliccio"
+        },
+        {
+          "x": 516229.2108012079,
+          "y": 5034577.380591054,
+          "radius": 4.2,
+          "type": "Masso/Pozzo"
+        }
+      ],
+      "relief": 1.23
+    },
+    "Campo Casuale #9": {
+      "coords_utm": [
+        [
+          516856.3148245883,
+          5034548.456370209
+        ],
+        [
+          516966.2978216917,
+          5034500.253783128
+        ],
+        [
+          516959.66949734796,
+          5034516.985175107
+        ],
+        [
+          516979.7613801153,
+          5034544.328424705
+        ],
+        [
+          516856.3148245883,
+          5034548.456370209
+        ]
+      ],
+      "history": [
+        {
+          "id": "39a38e35",
+          "date": "2026-12-10 12:15",
+          "work": "Giro 2 - Lavorazione Base + Rilievo (Giro 2: Ottimizzata Base + Rilievo)",
+          "mode_type": "FIRST_WORK_SURVEY",
+          "tractor": "Fendt 724 Vario",
+          "tool": "Barra Diserbo Gaspardo (6.0m)",
+          "operator": "-",
+          "distance_m": 328.4,
+          "turns_count": 10,
+          "climb_m": 10.4,
+          "fuel": "1.4 L",
+          "product_qty": "-",
+          "saved": "0.0 L",
+          "saved_product": "-"
+        },
+        {
+          "id": "a3bd1374",
+          "date": "2026-12-10 12:16",
+          "work": "Giro 3 - Lavorazione Ottimizzata 3D (Giro 3: Ottimizzata 3D + Ostacoli)",
+          "mode_type": "OPTIMIZED_WORK_3D",
+          "tractor": "Fendt 724 Vario",
+          "tool": "Barra Diserbo Gaspardo (6.0m)",
+          "operator": "-",
+          "distance_m": 316.1,
+          "turns_count": 9,
+          "climb_m": 10.1,
+          "fuel": "1.1 L",
+          "product_qty": "-",
+          "saved": "0.2 L",
+          "saved_product": "-"
+        }
+      ],
+      "notebook": [],
+      "obstacles": [
+        {
+          "x": 516944.58062822884,
+          "y": 5034526.606632156,
+          "radius": 5.0,
+          "type": "Albero"
+        },
+        {
+          "x": 516951.03330632945,
+          "y": 5034527.192045323,
+          "radius": 3.5,
+          "type": "Traliccio"
+        },
+        {
+          "x": 516935.3232708405,
+          "y": 5034527.098891488,
+          "radius": 4.2,
+          "type": "Masso/Pozzo"
+        }
+      ],
+      "relief": 1.59
     }
   },
   "tools": {
     "Barra Diserbo Gaspardo": {
-      "width": 6.0
+      "width": 6.0,
+      "category": "Irrorazione / Diserbo"
     },
     "Seminatrice Maschio": {
-      "width": 4.5
+      "width": 4.5,
+      "category": "Semina"
     },
     "Aratro 3 Vomeri": {
-      "width": 3.0
+      "width": 3.0,
+      "category": "Lavorazione Terreno"
     }
   },
   "tractors": {
